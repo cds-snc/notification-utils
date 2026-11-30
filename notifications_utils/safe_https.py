@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import certifi
 
 IPAddress: TypeAlias = ipaddress.IPv4Address | ipaddress.IPv6Address
+_IPNetwork: TypeAlias = ipaddress.IPv4Network | ipaddress.IPv6Network
 SocketAddress: TypeAlias = tuple[str, int] | tuple[str, int, int, int]
 
 INVALID_URL = "invalid_url"
@@ -50,14 +51,22 @@ INSECURE_TLS_CONTEXT = "insecure_tls_context"
 
 _HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-_METADATA_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+_DEFAULT_HTTPS_PORT = 443
+_MIN_PORT = 1
+_MAX_PORT = 65535
+_MAX_HOSTNAME_LENGTH = 253
+_DEFAULT_TIMEOUT_SECONDS = 10.0
+_UNSUPPORTED_FAMILY = "unsupported_family"
+_FAMILY_MISMATCH = "family_mismatch"
+_MALFORMED_RECORD_REASONS = frozenset({_UNSUPPORTED_FAMILY, _FAMILY_MISMATCH, INVALID_PORT})
+_METADATA_NETWORKS: tuple[_IPNetwork, ...] = (
     ipaddress.ip_network("100.100.100.200/32"),
     ipaddress.ip_network("168.63.129.16/32"),
     ipaddress.ip_network("169.254.169.254/32"),
     ipaddress.ip_network("169.254.170.2/32"),
     ipaddress.ip_network("fd00:ec2::254/128"),
 )
-_SPECIAL_USE_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+_SPECIAL_USE_NETWORKS: tuple[_IPNetwork, ...] = (
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("100.64.0.0/10"),
@@ -91,7 +100,7 @@ _SPECIAL_USE_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
 
 
 def _is_valid_port(port: object) -> bool:
-    return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+    return isinstance(port, int) and not isinstance(port, bool) and _MIN_PORT <= port <= _MAX_PORT
 
 
 class HTTPSSecurityError(Exception):
@@ -142,7 +151,7 @@ class ResolvedAddress:
     scope_id: int = 0
 
     @classmethod
-    def from_ip(cls, address: str | IPAddress, port: int = 443, scope_id: int = 0) -> ResolvedAddress:
+    def from_ip(cls, address: str | IPAddress, port: int = _DEFAULT_HTTPS_PORT, scope_id: int = 0) -> ResolvedAddress:
         if isinstance(address, str) and "%" in address:
             raise HTTPSPolicyError(INVALID_RESOLVED_ADDRESS)
         try:
@@ -218,6 +227,24 @@ def _policy_error(code: str, **details: object) -> HTTPSPolicyError:
     return HTTPSPolicyError(code, details=details)
 
 
+def _transport_error(code: str, error: BaseException, *, retryable: bool = True) -> HTTPSTransportError:
+    return HTTPSTransportError(code, retryable=retryable, details={"exception_type": type(error).__name__})
+
+
+def _connection_error(error: OSError) -> HTTPSTransportError:
+    code = CONNECTION_TIMEOUT if isinstance(error, (socket.timeout, TimeoutError)) else CONNECTION_FAILED
+    return _transport_error(code, error)
+
+
+def _is_control_code(code: int) -> bool:
+    return code < 0x20 or code == 0x7F
+
+
+def _require_ascii(code: str, *components: str) -> None:
+    if not all(component.isascii() for component in components):
+        raise _policy_error(code)
+
+
 def _validate_percent_encoding(component: str) -> None:
     index = 0
     while index < len(component):
@@ -228,19 +255,15 @@ def _validate_percent_encoding(component: str) -> None:
         if index + 2 >= len(component) or component[index + 1] not in _HEX_DIGITS or component[index + 2] not in _HEX_DIGITS:
             raise _policy_error(AMBIGUOUS_ENCODING)
 
-        decoded_byte = int(component[index + 1 : index + 3], 16)
-        if decoded_byte < 0x20 or decoded_byte == 0x7F:
+        if _is_control_code(int(component[index + 1 : index + 3], 16)):
             raise _policy_error(AMBIGUOUS_ENCODING)
         index += 3
 
 
-def _validate_hostname(hostname: str, netloc: str) -> IPAddress | None:
-    try:
-        hostname.encode("ascii")
-    except UnicodeEncodeError:
-        raise _policy_error(NON_ASCII_HOSTNAME) from None
+def _validate_hostname(hostname: str, *, bracketed: bool) -> IPAddress | None:
+    _require_ascii(NON_ASCII_HOSTNAME, hostname)
 
-    if not hostname or len(hostname) > 253 or hostname.endswith("."):
+    if not hostname or len(hostname) > _MAX_HOSTNAME_LENGTH or hostname.endswith("."):
         raise _policy_error(INVALID_HOST)
 
     try:
@@ -249,7 +272,7 @@ def _validate_hostname(hostname: str, netloc: str) -> IPAddress | None:
         ip_address = None
 
     if ip_address is not None:
-        if isinstance(ip_address, ipaddress.IPv6Address) and not netloc.startswith("["):
+        if isinstance(ip_address, ipaddress.IPv6Address) and not bracketed:
             raise _policy_error(INVALID_HOST)
         return ip_address
 
@@ -262,14 +285,14 @@ def _validate_hostname(hostname: str, netloc: str) -> IPAddress | None:
     return None
 
 
-def _parse_port(netloc: str, hostname: str) -> tuple[int, bool]:
+def _parse_port(netloc: str) -> tuple[int, bool]:
     if netloc.startswith("["):
         closing_bracket = netloc.find("]")
         if closing_bracket == -1:
             raise _policy_error(INVALID_HOST)
         suffix = netloc[closing_bracket + 1 :]
         if not suffix:
-            return 443, False
+            return _DEFAULT_HTTPS_PORT, False
         if not suffix.startswith(":"):
             raise _policy_error(INVALID_PORT)
         port_text = suffix[1:]
@@ -277,20 +300,20 @@ def _parse_port(netloc: str, hostname: str) -> tuple[int, bool]:
         if netloc.count(":") > 1:
             raise _policy_error(INVALID_HOST)
         if ":" not in netloc:
-            return 443, False
+            return _DEFAULT_HTTPS_PORT, False
         port_text = netloc.rsplit(":", 1)[1]
 
     if not port_text or not port_text.isascii() or not port_text.isdigit():
         raise _policy_error(INVALID_PORT)
 
     port = int(port_text)
-    if not 1 <= port <= 65535:
+    if not _is_valid_port(port):
         raise _policy_error(INVALID_PORT)
     return port, True
 
 
 def _validate_url_characters(url: str) -> None:
-    if any(character.isspace() or ord(character) < 0x20 or ord(character) == 0x7F for character in url):
+    if any(character.isspace() or _is_control_code(ord(character)) for character in url):
         raise _policy_error(AMBIGUOUS_ENCODING)
     if "\\" in url:
         raise _policy_error(AMBIGUOUS_ENCODING)
@@ -326,16 +349,12 @@ def parse_https_url(url: str) -> HTTPSRequestTarget:
     if hostname is None:
         raise _policy_error(INVALID_HOST)
 
-    port, explicit_port = _parse_port(parsed.netloc, hostname)
-    ip_address = _validate_hostname(hostname, parsed.netloc)
+    port, explicit_port = _parse_port(parsed.netloc)
+    ip_address = _validate_hostname(hostname, bracketed=parsed.netloc.startswith("["))
     path = parsed.path or "/"
     if not path.startswith("/"):
         raise _policy_error(INVALID_URL)
-    try:
-        path.encode("ascii")
-        parsed.query.encode("ascii")
-    except UnicodeEncodeError:
-        raise _policy_error(AMBIGUOUS_ENCODING) from None
+    _require_ascii(AMBIGUOUS_ENCODING, path, parsed.query)
     _validate_percent_encoding(path)
     _validate_percent_encoding(parsed.query)
 
@@ -352,23 +371,30 @@ def parse_https_url(url: str) -> HTTPSRequestTarget:
     return target
 
 
+def _in_any_network(address: IPAddress, networks: Iterable[_IPNetwork]) -> bool:
+    return any(address in network for network in networks if address.version == network.version)
+
+
 def _address_reason(address: ResolvedAddress) -> str | None:
-    if address.family not in (socket.AF_INET, socket.AF_INET6):
-        return "unsupported_family"
-    if address.family == socket.AF_INET and not isinstance(address.address, ipaddress.IPv4Address):
-        return "family_mismatch"
-    if address.family == socket.AF_INET6 and not isinstance(address.address, ipaddress.IPv6Address):
-        return "family_mismatch"
+    expected_type: type[IPAddress]
+    if address.family == socket.AF_INET:
+        expected_type = ipaddress.IPv4Address
+    elif address.family == socket.AF_INET6:
+        expected_type = ipaddress.IPv6Address
+    else:
+        return _UNSUPPORTED_FAMILY
+    if not isinstance(address.address, expected_type):
+        return _FAMILY_MISMATCH
     if not _is_valid_port(address.port):
-        return "invalid_port"
+        return INVALID_PORT
     if isinstance(address.address, ipaddress.IPv6Address):
         if address.address.ipv4_mapped is not None:
             return IPV4_MAPPED_IPV6
         if address.scope_id:
             return "scoped_address"
-    if any(address.address in network for network in _METADATA_NETWORKS if address.address.version == network.version):
+    if _in_any_network(address.address, _METADATA_NETWORKS):
         return METADATA_ADDRESS
-    if any(address.address in network for network in _SPECIAL_USE_NETWORKS if address.address.version == network.version):
+    if _in_any_network(address.address, _SPECIAL_USE_NETWORKS):
         return "special_use"
     if address.address.is_multicast:
         return "multicast"
@@ -395,12 +421,10 @@ def validate_address(address: ResolvedAddress) -> ResolvedAddress:
     reason = _address_reason(address)
     if reason is None:
         return address
-    if reason in {"unsupported_family", "family_mismatch", "invalid_port"}:
+    if reason in _MALFORMED_RECORD_REASONS:
         raise _policy_error(INVALID_RESOLVED_ADDRESS, reason=reason)
-    if reason == IPV4_MAPPED_IPV6:
-        raise _policy_error(IPV4_MAPPED_IPV6, address=str(address.address))
-    if reason == METADATA_ADDRESS:
-        raise _policy_error(METADATA_ADDRESS, address=str(address.address))
+    if reason in {IPV4_MAPPED_IPV6, METADATA_ADDRESS}:
+        raise _policy_error(reason, address=str(address.address))
     raise _policy_error(UNSAFE_ADDRESS, address=str(address.address), reason=reason)
 
 
@@ -446,6 +470,23 @@ class HTTPSResponse:
         return self.status_code
 
 
+def _resolved_address_from_record(family: int, sockaddr: object) -> ResolvedAddress | None:
+    if family == socket.AF_INET:
+        label, min_length = "IPv4", 2
+    elif family == socket.AF_INET6:
+        label, min_length = "IPv6", 4
+    else:
+        return None
+
+    if not isinstance(sockaddr, tuple) or len(sockaddr) < min_length:
+        raise ValueError(f"invalid {label} resolver answer")
+    if not isinstance(sockaddr[0], str):
+        raise ValueError(f"invalid {label} resolver address")
+    port = int(sockaddr[1])
+    scope_id = int(sockaddr[3]) if family == socket.AF_INET6 else 0
+    return ResolvedAddress.from_ip(sockaddr[0], port, scope_id)
+
+
 class SystemAddressResolver:
     """Resolve hostnames with uncached A and AAAA lookups."""
 
@@ -459,31 +500,16 @@ class SystemAddressResolver:
                 proto=socket.IPPROTO_TCP,
             )
         except (OSError, ValueError) as error:
-            raise HTTPSTransportError(
-                DNS_RESOLUTION_FAILED,
-                details={"exception_type": type(error).__name__},
-            ) from error
+            raise _transport_error(DNS_RESOLUTION_FAILED, error) from error
 
         addresses: list[ResolvedAddress] = []
         try:
             for family, _socktype, _protocol, _canonname, sockaddr in records:
-                if family == socket.AF_INET:
-                    if not isinstance(sockaddr, tuple) or len(sockaddr) < 2:
-                        raise ValueError("invalid IPv4 resolver answer")
-                    if not isinstance(sockaddr[0], str):
-                        raise ValueError("invalid IPv4 resolver address")
-                    addresses.append(ResolvedAddress.from_ip(sockaddr[0], int(sockaddr[1])))
-                elif family == socket.AF_INET6:
-                    if not isinstance(sockaddr, tuple) or len(sockaddr) < 4:
-                        raise ValueError("invalid IPv6 resolver answer")
-                    if not isinstance(sockaddr[0], str):
-                        raise ValueError("invalid IPv6 resolver address")
-                    addresses.append(ResolvedAddress.from_ip(sockaddr[0], int(sockaddr[1]), int(sockaddr[3])))
+                address = _resolved_address_from_record(family, sockaddr)
+                if address is not None:
+                    addresses.append(address)
         except (TypeError, ValueError, HTTPSPolicyError) as error:
-            raise HTTPSTransportError(
-                DNS_RESOLUTION_FAILED,
-                details={"exception_type": type(error).__name__},
-            ) from error
+            raise _transport_error(DNS_RESOLUTION_FAILED, error) from error
 
         if not addresses:
             raise HTTPSTransportError(DNS_NO_ADDRESSES)
@@ -501,20 +527,10 @@ class SocketAddressConnector:
             connected_socket.settimeout(timeout)
             connected_socket.connect(address.sockaddr)
             return connected_socket
-        except (socket.timeout, TimeoutError) as error:
-            if connected_socket is not None:
-                connected_socket.close()
-            raise HTTPSTransportError(
-                CONNECTION_TIMEOUT,
-                details={"exception_type": type(error).__name__},
-            ) from error
         except OSError as error:
             if connected_socket is not None:
                 connected_socket.close()
-            raise HTTPSTransportError(
-                CONNECTION_FAILED,
-                details={"exception_type": type(error).__name__},
-            ) from error
+            raise _connection_error(error) from error
 
 
 def _default_ssl_context() -> ssl.SSLContext:
@@ -588,28 +604,31 @@ def _validate_target(target: HTTPSRequestTarget) -> HTTPSRequestTarget:
         raise _policy_error(INVALID_URL)
     if not isinstance(target.explicit_port, bool) or not isinstance(target.port, int) or isinstance(target.port, bool):
         raise _policy_error(INVALID_URL)
-    if not 1 <= target.port <= 65535:
+    if not _is_valid_port(target.port):
         raise _policy_error(INVALID_PORT)
     _validate_url_characters(target.hostname + target.path + target.query)
-    try:
-        target.hostname.encode("ascii")
-        target.path.encode("ascii")
-        target.query.encode("ascii")
-    except UnicodeEncodeError:
-        raise _policy_error(AMBIGUOUS_ENCODING) from None
+    _require_ascii(AMBIGUOUS_ENCODING, target.hostname, target.path, target.query)
     if not target.path.startswith("/") or "?" in target.path or "#" in target.path or "#" in target.query:
         raise _policy_error(INVALID_URL)
     _validate_percent_encoding(target.path)
     _validate_percent_encoding(target.query)
-    hostname = _validate_hostname(
-        target.hostname,
-        f"[{target.hostname}]" if ":" in target.hostname else target.hostname,
-    )
-    if hostname != target.ip_address:
+    hostname_ip_address = _validate_hostname(target.hostname, bracketed=":" in target.hostname)
+    if hostname_ip_address != target.ip_address:
         raise _policy_error(INVALID_HOST)
     if target.ip_address is not None:
         validate_address(ResolvedAddress.from_ip(target.ip_address, target.port))
     return target
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedRequest:
+    """A fully validated request, ready to be sent over a connected socket."""
+
+    method: str
+    target: HTTPSRequestTarget
+    headers: Mapping[str, str]
+    body: bytes | None
+    timeout: float
 
 
 class SafeHTTPSClient:
@@ -633,45 +652,34 @@ class SafeHTTPSClient:
         *,
         headers: Mapping[str, str] | None = None,
         body: bytes | bytearray | memoryview | str | None = None,
-        timeout: float = 10.0,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
     ) -> HTTPSResponse:
         normalized_method = _validate_method(method)
         _validate_timeout(timeout)
         request_target = _validate_target(parse_https_url(target) if isinstance(target, str) else target)
-        request_headers = _validate_headers(headers, request_target.host_header)
-        request_body = _normalize_body(body)
+        prepared = _PreparedRequest(
+            method=normalized_method,
+            target=request_target,
+            headers=_validate_headers(headers, request_target.host_header),
+            body=_normalize_body(body),
+            timeout=timeout,
+        )
 
-        addresses = self._resolve(request_target)
+        addresses = self._resolve(prepared.target)
+        raw_socket = self._connect(addresses, prepared.timeout)
+        return self._request_over_socket(raw_socket, prepared)
+
+    def _connect(self, addresses: Iterable[ResolvedAddress], timeout: float) -> socket.socket:
         last_connection_error: HTTPSTransportError | None = None
         for address in addresses:
             try:
-                raw_socket = self.connector.connect(address, timeout)
+                return self.connector.connect(address, timeout)
             except HTTPSTransportError as error:
-                if error.code in {CONNECTION_FAILED, CONNECTION_TIMEOUT}:
-                    last_connection_error = error
-                    continue
-                raise
-            except (socket.timeout, TimeoutError) as error:
-                last_connection_error = HTTPSTransportError(
-                    CONNECTION_TIMEOUT,
-                    details={"exception_type": type(error).__name__},
-                )
-                continue
+                if error.code not in {CONNECTION_FAILED, CONNECTION_TIMEOUT}:
+                    raise
+                last_connection_error = error
             except OSError as error:
-                last_connection_error = HTTPSTransportError(
-                    CONNECTION_FAILED,
-                    details={"exception_type": type(error).__name__},
-                )
-                continue
-
-            return self._request_over_socket(
-                raw_socket,
-                request_target,
-                normalized_method,
-                request_headers,
-                request_body,
-                timeout,
-            )
+                last_connection_error = _connection_error(error)
 
         if last_connection_error is not None:
             raise last_connection_error
@@ -686,62 +694,45 @@ class SafeHTTPSClient:
         except HTTPSSecurityError:
             raise
         except Exception as error:
-            raise HTTPSTransportError(
-                DNS_RESOLUTION_FAILED,
-                details={"exception_type": type(error).__name__},
-            ) from error
+            raise _transport_error(DNS_RESOLUTION_FAILED, error) from error
         if not addresses:
             raise HTTPSTransportError(DNS_NO_ADDRESSES)
         return validate_resolved_addresses(addresses)
 
-    def _request_over_socket(
-        self,
-        raw_socket: socket.socket,
-        target: HTTPSRequestTarget,
-        method: str,
-        headers: Mapping[str, str],
-        body: bytes | None,
-        timeout: float,
-    ) -> HTTPSResponse:
+    def _wrap_tls(self, raw_socket: socket.socket, hostname: str) -> ssl.SSLSocket:
         try:
-            tls_socket = self.ssl_context.wrap_socket(raw_socket, server_hostname=target.hostname)
+            return self.ssl_context.wrap_socket(raw_socket, server_hostname=hostname)
         except ssl.CertificateError as error:
             raw_socket.close()
-            raise HTTPSTransportError(
-                TLS_CERTIFICATE_FAILED,
-                retryable=False,
-                details={"exception_type": type(error).__name__},
-            ) from error
-        except (ssl.SSLError, socket.timeout, TimeoutError, OSError) as error:
+            raise _transport_error(TLS_CERTIFICATE_FAILED, error, retryable=False) from error
+        except OSError as error:
             raw_socket.close()
-            raise HTTPSTransportError(
-                TLS_FAILED,
-                details={"exception_type": type(error).__name__},
-            ) from error
+            raise _transport_error(TLS_FAILED, error) from error
 
-        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
+    def _request_over_socket(self, raw_socket: socket.socket, request: _PreparedRequest) -> HTTPSResponse:
+        target = request.target
+        tls_socket = self._wrap_tls(raw_socket, target.hostname)
+
+        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=request.timeout)
         connection.sock = tls_socket
         try:
-            connection.request(method, target.request_target, body=body, headers=dict(headers), encode_chunked=False)
+            connection.request(
+                request.method,
+                target.request_target,
+                body=request.body,
+                headers=dict(request.headers),
+                encode_chunked=False,
+            )
             response = connection.getresponse()
             response_body = response.read()
             response_headers: tuple[tuple[str, str], ...] = tuple((name, value) for name, value in response.getheaders())
             return HTTPSResponse(response.status, response.reason, response_headers, response_body)
         except (socket.timeout, TimeoutError) as error:
-            raise HTTPSTransportError(
-                HTTP_TIMEOUT,
-                details={"exception_type": type(error).__name__},
-            ) from error
+            raise _transport_error(HTTP_TIMEOUT, error) from error
         except http.client.HTTPException as error:
-            raise HTTPSTransportError(
-                HTTP_PROTOCOL_FAILED,
-                details={"exception_type": type(error).__name__},
-            ) from error
+            raise _transport_error(HTTP_PROTOCOL_FAILED, error) from error
         except OSError as error:
-            raise HTTPSTransportError(
-                HTTP_IO_FAILED,
-                details={"exception_type": type(error).__name__},
-            ) from error
+            raise _transport_error(HTTP_IO_FAILED, error) from error
         finally:
             connection.close()
 
