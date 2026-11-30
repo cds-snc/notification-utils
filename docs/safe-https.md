@@ -1,6 +1,6 @@
 # Safe HTTPS
 
-The safe HTTPS API in `notifications-utils` is framework-neutral and is intended for caller-controlled outbound HTTPS requests, including user-configured callbacks. The released API is available in version `53.3.0`.
+The safe HTTPS API in `notifications-utils` is framework-neutral and is intended for caller-controlled outbound HTTPS requests, including user-configured callbacks. The released API is available in version `54.3.0`.
 
 ## Public API
 
@@ -23,8 +23,8 @@ The main entry points are:
 
 - `parse_https_url(url) -> HTTPSRequestTarget`: pure HTTPS parsing and target normalization.
 - `validate_address(address)` and `validate_resolved_addresses(addresses)`: pure address policy checks.
-- `SafeHTTPSClient.request(method, target, headers, body, timeout) -> HTTPSResponse`: one safe HTTPS exchange.
-- `HTTPSResponse`: status code, reason, response headers, and fully read response body.
+- `SafeHTTPSClient.request(method, target, headers, body, timeout, max_response_bytes) -> HTTPSResponse`: one safe HTTPS exchange.
+- `HTTPSResponse`: status code, reason, response headers, and fully read, size-bounded response body.
 - `AddressResolver` and `AddressConnector`: injectable resolver and numeric-socket seams for tests.
 - `SystemAddressResolver` and `SocketAddressConnector`: default production implementations.
 - `HTTPSPolicyError` and `HTTPSTransportError`: structured failure types.
@@ -39,6 +39,8 @@ For hostnames, the transport performs a fresh uncached A/AAAA resolution immedia
 
 Numeric literals receive the same address policy and do not trigger a second hostname lookup.
 
+Request headers are validated before any network activity. Names and values must be strings, names must be unique ignoring case, and a caller-supplied `Host` header is rejected because the transport sets it from the validated target. Header names must not contain control characters, and values must not contain control characters other than horizontal tab; violations are reported as `invalid_header`.
+
 ## Transport Guarantees
 
 The transport connects directly to the validated numeric address. It does not use proxy environment variables, `requests`, `urllib3`, ordinary hostname connection helpers, or a fallback path that performs a second DNS lookup.
@@ -51,7 +53,9 @@ TLS uses certificate verification and hostname checking with the existing `certi
 
 Redirects are disabled. A 3xx response is returned to the caller and never followed. HTTP status handling, application payload format, retries, and suspension remain consumer responsibilities.
 
-The transport creates a fresh connection for each request and does not log request URLs, headers, bearer tokens, or bodies. Structured errors contain only safe details such as an error code, exception type, address-policy reason, or DNS answer counts.
+Response bodies are bounded so that an untrusted endpoint cannot exhaust the memory of the calling process. `max_response_bytes` defaults to 1 MiB (1,048,576 bytes) and must be a positive integer; there is no unbounded mode, and callers that expect larger responses pass a larger limit. A response whose declared `Content-Length` exceeds the limit is rejected without reading its body. Otherwise at most `max_response_bytes + 1` bytes are read, which also bounds chunked responses. An oversized response raises `response_too_large` rather than returning a truncated body.
+
+The transport creates a fresh connection for each request and does not log request URLs, headers, bearer tokens, or bodies. Structured errors contain only safe details such as an error code, exception type, address-policy reason, DNS answer counts, or the configured response size limit.
 
 ## Errors
 
@@ -64,9 +68,9 @@ Every `HTTPSSecurityError` exposes:
 
 `HTTPSPolicyError` failures are permanent and have `retryable == False`. Policy identifiers are:
 
-`invalid_url`, `unsupported_scheme`, `userinfo_not_allowed`, `fragment_not_allowed`, `ambiguous_encoding`, `invalid_host`, `non_ascii_hostname`, `invalid_port`, `invalid_resolved_address`, `no_addresses`, `unsafe_address`, `metadata_address`, `ipv4_mapped_ipv6`, `mixed_dns_answers`, `invalid_method`, `invalid_header`, `host_header_not_allowed`, `invalid_body`, `invalid_timeout`, and `insecure_tls_context`.
+`invalid_url`, `unsupported_scheme`, `userinfo_not_allowed`, `fragment_not_allowed`, `ambiguous_encoding`, `invalid_host`, `non_ascii_hostname`, `invalid_port`, `invalid_resolved_address`, `no_addresses`, `unsafe_address`, `metadata_address`, `ipv4_mapped_ipv6`, `mixed_dns_answers`, `invalid_method`, `invalid_header`, `host_header_not_allowed`, `invalid_body`, `invalid_timeout`, `invalid_max_response_bytes`, and `insecure_tls_context`.
 
-`HTTPSTransportError` identifiers are `dns_resolution_failed`, `dns_no_addresses`, `connection_failed`, `connection_timeout`, `tls_certificate_failed`, `tls_failed`, `http_io_failed`, `http_timeout`, and `http_protocol_failed`. DNS, connection, timeout, I/O, and handshake failures are retryable by default. Certificate verification failures are transport failures but are marked non-retryable. A response status code, including a 3xx or 5xx status, is not itself a transport exception.
+`HTTPSTransportError` identifiers are `dns_resolution_failed`, `dns_no_addresses`, `connection_failed`, `connection_timeout`, `tls_certificate_failed`, `tls_failed`, `http_io_failed`, `http_timeout`, `http_protocol_failed`, and `response_too_large`. DNS, connection, timeout, I/O, and handshake failures are retryable by default. Certificate verification failures and oversized responses are transport failures but are marked non-retryable. A response status code, including a 3xx or 5xx status, is not itself a transport exception.
 
 ## Testing Consumers
 

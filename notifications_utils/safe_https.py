@@ -42,11 +42,13 @@ TLS_FAILED = "tls_failed"
 HTTP_IO_FAILED = "http_io_failed"
 HTTP_TIMEOUT = "http_timeout"
 HTTP_PROTOCOL_FAILED = "http_protocol_failed"
+RESPONSE_TOO_LARGE = "response_too_large"
 INVALID_METHOD = "invalid_method"
 INVALID_HEADER = "invalid_header"
 HOST_HEADER_NOT_ALLOWED = "host_header_not_allowed"
 INVALID_BODY = "invalid_body"
 INVALID_TIMEOUT = "invalid_timeout"
+INVALID_MAX_RESPONSE_BYTES = "invalid_max_response_bytes"
 INSECURE_TLS_CONTEXT = "insecure_tls_context"
 
 _HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -56,6 +58,7 @@ _MIN_PORT = 1
 _MAX_PORT = 65535
 _MAX_HOSTNAME_LENGTH = 253
 _DEFAULT_TIMEOUT_SECONDS = 10.0
+_DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
 _UNSUPPORTED_FAMILY = "unsupported_family"
 _FAMILY_MISMATCH = "family_mismatch"
 _MALFORMED_RECORD_REASONS = frozenset({_UNSUPPORTED_FAMILY, _FAMILY_MISMATCH, INVALID_PORT})
@@ -243,6 +246,10 @@ def _is_control_code(code: int) -> bool:
 def _require_ascii(code: str, *components: str) -> None:
     if not all(component.isascii() for component in components):
         raise _policy_error(code)
+
+
+def _has_control_character(text: str, *, allowed: str = "") -> bool:
+    return any(_is_control_code(ord(character)) and character not in allowed for character in text)
 
 
 def _validate_percent_encoding(component: str) -> None:
@@ -553,6 +560,24 @@ def _validate_timeout(timeout: float) -> None:
         raise _policy_error(INVALID_TIMEOUT)
 
 
+def _validate_max_response_bytes(max_response_bytes: int) -> None:
+    if not isinstance(max_response_bytes, int) or isinstance(max_response_bytes, bool) or max_response_bytes <= 0:
+        raise _policy_error(INVALID_MAX_RESPONSE_BYTES)
+
+
+def _response_too_large(max_response_bytes: int) -> HTTPSTransportError:
+    return HTTPSTransportError(RESPONSE_TOO_LARGE, retryable=False, details={"max_response_bytes": max_response_bytes})
+
+
+def _read_limited_body(response: http.client.HTTPResponse, max_response_bytes: int) -> bytes:
+    if response.length is not None and response.length > max_response_bytes:
+        raise _response_too_large(max_response_bytes)
+    body = response.read(max_response_bytes + 1)
+    if len(body) > max_response_bytes:
+        raise _response_too_large(max_response_bytes)
+    return body
+
+
 def _validate_method(method: str) -> str:
     if not isinstance(method, str) or not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", method):
         raise _policy_error(INVALID_METHOD)
@@ -574,7 +599,7 @@ def _validate_headers(headers: Mapping[str, str] | None, host_header: str) -> di
     for name, value in header_items:
         if not isinstance(name, str) or not isinstance(value, str) or not name:
             raise _policy_error(INVALID_HEADER)
-        if "\r" in name or "\n" in name or "\r" in value or "\n" in value:
+        if _has_control_character(name) or _has_control_character(value, allowed="\t"):
             raise _policy_error(INVALID_HEADER)
         if name.lower() == "host":
             raise _policy_error(HOST_HEADER_NOT_ALLOWED)
@@ -629,6 +654,7 @@ class _PreparedRequest:
     headers: Mapping[str, str]
     body: bytes | None
     timeout: float
+    max_response_bytes: int
 
 
 class SafeHTTPSClient:
@@ -653,9 +679,11 @@ class SafeHTTPSClient:
         headers: Mapping[str, str] | None = None,
         body: bytes | bytearray | memoryview | str | None = None,
         timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
     ) -> HTTPSResponse:
         normalized_method = _validate_method(method)
         _validate_timeout(timeout)
+        _validate_max_response_bytes(max_response_bytes)
         request_target = _validate_target(parse_https_url(target) if isinstance(target, str) else target)
         prepared = _PreparedRequest(
             method=normalized_method,
@@ -663,6 +691,7 @@ class SafeHTTPSClient:
             headers=_validate_headers(headers, request_target.host_header),
             body=_normalize_body(body),
             timeout=timeout,
+            max_response_bytes=max_response_bytes,
         )
 
         addresses = self._resolve(prepared.target)
@@ -724,7 +753,7 @@ class SafeHTTPSClient:
                 encode_chunked=False,
             )
             response = connection.getresponse()
-            response_body = response.read()
+            response_body = _read_limited_body(response, request.max_response_bytes)
             response_headers: tuple[tuple[str, str], ...] = tuple((name, value) for name, value in response.getheaders())
             return HTTPSResponse(response.status, response.reason, response_headers, response_body)
         except (socket.timeout, TimeoutError) as error:
@@ -759,6 +788,7 @@ __all__ = [
     "INVALID_HOST",
     "INVALID_HEADER",
     "INSECURE_TLS_CONTEXT",
+    "INVALID_MAX_RESPONSE_BYTES",
     "INVALID_METHOD",
     "INVALID_PORT",
     "INVALID_RESOLVED_ADDRESS",
@@ -769,6 +799,7 @@ __all__ = [
     "MIXED_DNS_ANSWERS",
     "NO_ADDRESSES",
     "NON_ASCII_HOSTNAME",
+    "RESPONSE_TOO_LARGE",
     "ResolvedAddress",
     "SafeHTTPSClient",
     "SocketAddressConnector",

@@ -1,5 +1,6 @@
 import dataclasses
 import http.client
+import io
 import ipaddress
 import socket
 import ssl
@@ -22,6 +23,7 @@ from notifications_utils.safe_https import (
     INVALID_BODY,
     INVALID_HEADER,
     INVALID_HOST,
+    INVALID_MAX_RESPONSE_BYTES,
     INVALID_METHOD,
     INVALID_PORT,
     INVALID_RESOLVED_ADDRESS,
@@ -32,6 +34,7 @@ from notifications_utils.safe_https import (
     MIXED_DNS_ANSWERS,
     NO_ADDRESSES,
     NON_ASCII_HOSTNAME,
+    RESPONSE_TOO_LARGE,
     TLS_CERTIFICATE_FAILED,
     TLS_FAILED,
     UNSAFE_ADDRESS,
@@ -123,14 +126,17 @@ class FakeTLSContext:
 
 
 class FakeHTTPResponse:
-    def __init__(self, status=200, reason="OK", headers=(), body=b""):
+    def __init__(self, status=200, reason="OK", headers=(), body=b"", length=None):
         self.status = status
         self.reason = reason
         self.headers = tuple(headers)
         self.body = body
+        self.length = length
+        self.read_sizes = []
 
-    def read(self):
-        return self.body
+    def read(self, amt=None):
+        self.read_sizes.append(amt)
+        return self.body if amt is None else self.body[:amt]
 
     def getheaders(self):
         return self.headers
@@ -848,7 +854,15 @@ def test_safe_client_connects_to_ip_literals_without_dns(fake_http, url, sockadd
         ({"headers": {"": "1"}}, INVALID_HEADER),
         ({"headers": {"X-Test": 1}}, INVALID_HEADER),
         ({"headers": {"X-Test": "bad\nvalue"}}, INVALID_HEADER),
+        ({"headers": {"X-Test": "bad\rvalue"}}, INVALID_HEADER),
+        ({"headers": {"X-Test": "bad\x00value"}}, INVALID_HEADER),
+        ({"headers": {"X-Test": "bad\x1fvalue"}}, INVALID_HEADER),
+        ({"headers": {"X-Test": "bad\x7fvalue"}}, INVALID_HEADER),
         ({"headers": {"X-Test\r": "1"}}, INVALID_HEADER),
+        ({"headers": {"X-Test\n": "1"}}, INVALID_HEADER),
+        ({"headers": {"X-Test\x00": "1"}}, INVALID_HEADER),
+        ({"headers": {"X-\tTest": "1"}}, INVALID_HEADER),
+        ({"headers": {"X-Test\x7f": "1"}}, INVALID_HEADER),
         ({"headers": {"Host": "10.0.0.1"}}, HOST_HEADER_NOT_ALLOWED),
         ({"headers": {"host": "10.0.0.1"}}, HOST_HEADER_NOT_ALLOWED),
         ({"timeout": 0}, INVALID_TIMEOUT),
@@ -858,6 +872,12 @@ def test_safe_client_connects_to_ip_literals_without_dns(fake_http, url, sockadd
         ({"timeout": -1}, INVALID_TIMEOUT),
         ({"timeout": "5"}, INVALID_TIMEOUT),
         ({"timeout": None}, INVALID_TIMEOUT),
+        ({"max_response_bytes": 0}, INVALID_MAX_RESPONSE_BYTES),
+        ({"max_response_bytes": -1}, INVALID_MAX_RESPONSE_BYTES),
+        ({"max_response_bytes": True}, INVALID_MAX_RESPONSE_BYTES),
+        ({"max_response_bytes": 1.5}, INVALID_MAX_RESPONSE_BYTES),
+        ({"max_response_bytes": "5"}, INVALID_MAX_RESPONSE_BYTES),
+        ({"max_response_bytes": None}, INVALID_MAX_RESPONSE_BYTES),
     ],
 )
 def test_safe_client_rejects_invalid_request_arguments_before_network(fake_http, arguments, code):
@@ -888,6 +908,110 @@ def test_safe_client_normalizes_body_to_bytes(fake_http, body, expected):
     harness.client.request("POST", "https://callback.example/hook", body=body)
 
     assert fake_http.instances[0].requests[0][2] == expected
+
+
+def test_safe_client_allows_horizontal_tab_in_header_values(fake_http):
+    harness = make_client()
+
+    harness.client.request("POST", "https://callback.example/hook", headers={"X-Test": "a\tb"})
+
+    assert fake_http.instances[0].requests[0][3]["X-Test"] == "a\tb"
+
+
+def make_real_response(raw):
+    stream = io.BytesIO(raw)
+
+    class RawSocket:
+        def makefile(self, mode):
+            return stream
+
+    response = http.client.HTTPResponse(cast(socket.socket, RawSocket()))
+    response.begin()
+    return response, stream
+
+
+def test_safe_client_returns_response_body_at_the_limit(fake_http):
+    fake_http.response = FakeHTTPResponse(body=b"12345")
+    harness = make_client()
+
+    response = harness.client.request("GET", "https://callback.example/hook", max_response_bytes=5)
+
+    assert response.body == b"12345"
+    assert fake_http.response.read_sizes == [6]
+
+
+def test_safe_client_rejects_response_body_over_the_limit_after_a_bounded_read(fake_http):
+    fake_http.response = FakeHTTPResponse(body=b"123456")
+    harness = make_client()
+
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client.request("GET", "https://callback.example/hook", max_response_bytes=5)
+
+    assert error.value.code == RESPONSE_TOO_LARGE
+    assert error.value.category == "transport"
+    assert error.value.retryable is False
+    assert error.value.details == {"max_response_bytes": 5}
+    assert fake_http.response.read_sizes == [6]
+    assert fake_http.instances[0].closed is True
+
+
+def test_safe_client_rejects_oversized_content_length_without_reading_the_body(fake_http):
+    fake_http.response = FakeHTTPResponse(body=b"123", length=6)
+    harness = make_client()
+
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client.request("GET", "https://callback.example/hook", max_response_bytes=5)
+
+    assert error.value.code == RESPONSE_TOO_LARGE
+    assert fake_http.response.read_sizes == []
+    assert fake_http.instances[0].closed is True
+
+
+def test_safe_client_limits_response_bodies_to_one_mebibyte_by_default(fake_http):
+    fake_http.response = FakeHTTPResponse(body=b"x" * (1024 * 1024))
+    harness = make_client()
+
+    assert len(harness.client.request("GET", "https://callback.example/hook").body) == 1024 * 1024
+
+    fake_http.response = FakeHTTPResponse(body=b"x" * (1024 * 1024 + 1))
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client.request("GET", "https://callback.example/hook")
+
+    assert error.value.code == RESPONSE_TOO_LARGE
+    assert error.value.details == {"max_response_bytes": 1024 * 1024}
+
+
+def test_safe_client_stops_reading_an_oversized_chunked_response_early(fake_http):
+    raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3e8\r\n" + b"a" * 1000 + b"\r\n0\r\n\r\n"
+    fake_http.response, stream = make_real_response(raw)
+    harness = make_client()
+
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client.request("GET", "https://callback.example/hook", max_response_bytes=5)
+
+    assert error.value.code == RESPONSE_TOO_LARGE
+    assert stream.tell() < 100
+
+
+def test_safe_client_rejects_oversized_real_content_length_before_reading_the_body(fake_http):
+    head = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"
+    fake_http.response, stream = make_real_response(head + b"a" * 1000)
+    harness = make_client()
+
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client.request("GET", "https://callback.example/hook", max_response_bytes=5)
+
+    assert error.value.code == RESPONSE_TOO_LARGE
+    assert stream.tell() == len(head)
+
+
+def test_safe_client_returns_real_response_body_within_the_limit(fake_http):
+    fake_http.response, _stream = make_real_response(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+    harness = make_client()
+
+    response = harness.client.request("GET", "https://callback.example/hook", max_response_bytes=5)
+
+    assert response.body == b"abc"
 
 
 @pytest.mark.parametrize("check_mode", [ssl.CERT_REQUIRED, ssl.CERT_OPTIONAL])
