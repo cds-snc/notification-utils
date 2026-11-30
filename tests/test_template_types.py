@@ -6,8 +6,9 @@ from unittest import mock
 
 import pytest
 from bs4 import BeautifulSoup
-from flask import Markup
 from freezegun import freeze_time
+from markupsafe import Markup
+from notifications_utils.email_assets import email_asset_urls
 from notifications_utils.formatters import unlink_govuk_escaped
 from notifications_utils.template import (
     EmailPreviewTemplate,
@@ -22,6 +23,8 @@ from notifications_utils.template import (
     WithSubjectTemplate,
     _render_conditional_email_markdown,
 )
+
+ASSET_URLS = email_asset_urls()
 
 
 def test_pass_through_renderer():
@@ -51,29 +54,39 @@ def test_fip_banner_english(renderer, show_banner):
     email.fip_banner_english = show_banner
     if show_banner:
         rendered_email = str(email)
-        assert "gc-logo-en.png" in rendered_email
-        assert "canada-logo.png" in rendered_email
+        assert ASSET_URLS["gc-logo-en.png"] in rendered_email
+        assert ASSET_URLS["canada-logo.png"] in rendered_email
         assert 'alt="Government of Canada"' in rendered_email
     else:
-        assert "gc-logo-en.png" not in str(email)
-        assert "canada-logo.png" not in str(email)
+        assert ASSET_URLS["gc-logo-en.png"] not in str(email)
+        assert ASSET_URLS["canada-logo.png"] not in str(email)
 
 
+@pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])
 @pytest.mark.parametrize("lang", ["en", "fr"])
 @pytest.mark.parametrize("asset_domain", [None, "assets.example.com"])
-def test_custom_asset_domain(lang, asset_domain):
+def test_custom_asset_domain(renderer, lang, asset_domain):
     expected_domain = asset_domain or "assets.notification.canada.ca"
-    email = EmailPreviewTemplate(
-        {
-            "content": "hello world",
-            "subject": "",
-        },
-        fip_banner_english=lang == "en",
-        fip_banner_french=lang == "fr",
-        asset_domain=asset_domain,
+    email = str(
+        renderer(
+            {
+                "content": "hello world",
+                "subject": "",
+            },
+            fip_banner_english=lang == "en",
+            fip_banner_french=lang == "fr",
+            asset_domain=asset_domain,
+        )
     )
 
-    assert f"https://{expected_domain}/gc-logo-{lang}.png" in str(email)
+    urls = email_asset_urls(asset_domain)
+    for name in (f"gc-logo-{lang}.png", "canada-logo.png"):
+        assert urls[name].startswith(f"https://{expected_domain}/email-assets/")
+        assert urls[name] in email
+    if renderer is HTMLEmailTemplate:
+        assert urls["1x1-ffffff.png"] in email
+    if asset_domain:
+        assert "assets.notification.canada.ca" not in email
 
 
 @pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])
@@ -84,12 +97,72 @@ def test_fip_banner_french(renderer, show_banner):
     email.fip_banner_french = show_banner
     if show_banner:
         rendered_email = str(email)
-        assert "gc-logo-fr.png" in rendered_email
-        assert "canada-logo.png" in rendered_email
+        assert ASSET_URLS["gc-logo-fr.png"] in rendered_email
+        assert ASSET_URLS["canada-logo.png"] in rendered_email
         assert 'alt="Gouvernement du Canada"' in rendered_email
     else:
-        assert "gc-logo-fr.png" not in str(email)
-        assert "canada-logo.png" not in str(email)
+        assert ASSET_URLS["gc-logo-fr.png"] not in str(email)
+        assert ASSET_URLS["canada-logo.png"] not in str(email)
+
+
+@pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])
+@pytest.mark.parametrize(
+    "header_options, expected_header",
+    [
+        ({"fip_banner_english": True}, ASSET_URLS["gc-logo-en.png"]),
+        ({"fip_banner_english": False, "fip_banner_french": True}, ASSET_URLS["gc-logo-fr.png"]),
+        ({"fip_banner_english": False, "brand_logo": "example-logo.png"}, "example-logo.png"),
+        ({"fip_banner_english": False, "show_header": False}, None),
+    ],
+)
+@pytest.mark.parametrize("show_footer", [True, False])
+def test_header_and_footer_are_independent(renderer, header_options, expected_header, show_footer):
+    email = str(
+        renderer(
+            {"content": "body marker", "subject": ""},
+            **header_options,
+            show_footer=show_footer,
+        )
+    )
+
+    if expected_header:
+        assert expected_header in email
+    else:
+        assert ASSET_URLS["gc-logo-en.png"] not in email
+        assert ASSET_URLS["gc-logo-fr.png"] not in email
+    assert (ASSET_URLS["canada-logo.png"] in email) is show_footer
+    assert "body marker" in email
+
+
+@pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])
+def test_no_header_suppresses_legacy_and_custom_branding(renderer):
+    email = str(
+        renderer(
+            {"content": "body marker", "subject": ""},
+            fip_banner_english=False,
+            fip_banner_french=True,
+            brand_name="canada.ca-fr",
+            brand_logo="example-logo.png",
+            brand_text="Example department",
+            show_header=False,
+            show_footer=False,
+        )
+    )
+
+    assert ASSET_URLS["gc-logo-en.png"] not in email
+    assert ASSET_URLS["gc-logo-fr.png"] not in email
+    assert ASSET_URLS["canada-logo.png"] not in email
+    assert "example-logo.png" not in email
+    assert "Example department" not in email
+    assert "body marker" in email
+
+
+@pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])
+def test_legacy_canada_ca_fr_branding_is_unchanged(renderer):
+    email = str(renderer({"content": "body marker", "subject": ""}, brand_name="canada.ca-fr"))
+
+    assert ASSET_URLS["gc-logo-fr.png"] in email
+    assert ASSET_URLS["canada-logo.png"] in email
 
 
 def test_logo_with_background_colour_shows():
@@ -101,7 +174,7 @@ def test_logo_with_background_colour_shows():
             brand_colour="#eee",
         )
     )
-    assert "gc-logo-en.png" not in email
+    assert ASSET_URLS["gc-logo-en.png"] not in email
     assert 'bgcolor="#eee"' in email
     assert "background: linear-gradient(#eee, #eee);" in email
 
@@ -349,6 +422,11 @@ def test_preheader_is_at_start_of_html_emails():
             {},
             "short email",
         ),
+        (
+            "[[fr]]\n_(la version française suit)_\n[[/fr]]\n\n[[en]]\nHello **(( name ))**, this is *important*\n[[/en]]",
+            {"name": "Jo"},
+            "(la version française suit) Hello Jo, this is important",
+        ),
     ],
 )
 @mock.patch("notifications_utils.template.HTMLEmailTemplate.jinja_template.render", return_value="mocked")
@@ -510,6 +588,23 @@ def test_stripping_of_unsupported_characters_in_email_templates():
     expected = "line oneline two"
     assert expected in str(PlainTextEmailTemplate({"content": template_content, "subject": ""}))
     assert expected in str(HTMLEmailTemplate({"content": template_content, "subject": ""}))
+
+
+@pytest.mark.parametrize(
+    "template_content, expected",
+    [
+        (
+            "[[fr]]\n_(la version française suit)_\n[[/fr]]\n\n[[en]]\nHello ((name))\n[[/en]]\n\n---\n\n[[fr]]\nBonjour ((name))\n[[/fr]]",
+            "_(la version française suit)_\n\nHello Stephen\n\n"
+            "=================================================================\n\nBonjour Stephen\n",
+        ),
+        ("[[en]]hello[[/en]] [[fr]]bonjour[[/fr]]", "hello bonjour\n"),
+        ("[[rtl]]\nمرحبا\n[[/rtl]]", "مرحبا\n"),
+        ("[[en]]unbalanced", "unbalanced\n"),
+    ],
+)
+def test_plain_text_email_strips_language_and_rtl_tags(template_content, expected):
+    assert str(PlainTextEmailTemplate({"content": template_content, "subject": ""}, {"name": "Stephen"})) == expected
 
 
 @mock.patch("notifications_utils.template.add_prefix", return_value="")
