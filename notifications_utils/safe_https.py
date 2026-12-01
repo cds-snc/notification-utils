@@ -1,17 +1,22 @@
 """Secure, policy-enforced HTTPS requests for caller-controlled destinations.
 
 The public functional API consists of :func:`parse_https_url`,
-:func:`validate_address`, and :func:`validate_resolved_addresses`. Use
-``parse_https_url`` to validate and normalize an HTTPS URL before passing the
-result to :meth:`SafeHTTPSClient.request`. Use the address validation
-functions when resolving or inspecting numeric socket addresses independently
-of a request.
+:func:`validate`, :func:`validate_address`, and
+:func:`validate_resolved_addresses`. Use ``parse_https_url`` to validate and
+normalize an HTTPS URL without resolving hostnames; IP literals are still
+checked against address policy. Use ``validate`` for point-in-time preflight
+checks that parse and normalize the URL, resolve hostname targets, and
+validate every current resolver answer without opening a socket or making an
+HTTP request. Use the address validation functions when resolving or
+inspecting numeric socket addresses independently of a request.
 
 For a complete HTTPS exchange, construct :class:`SafeHTTPSClient` and call
 ``request`` with either the original URL or an :class:`HTTPSRequestTarget`.
 The client resolves hostnames immediately before connecting, validates every
 resolved address, connects directly to the validated numeric address, verifies
-TLS, and returns an :class:`HTTPSResponse`. The default
+TLS, and returns an :class:`HTTPSResponse`. Request-time DNS and address
+validation always run immediately before connecting, even when a caller has
+already used ``validate``. The default
 :class:`SystemAddressResolver` and :class:`SocketAddressConnector` can be
 replaced with implementations of :class:`AddressResolver` and
 :class:`AddressConnector` for tests.
@@ -450,6 +455,41 @@ def parse_https_url(url: str) -> HTTPSRequestTarget:
     return target
 
 
+def validate(
+    url: str,
+    *,
+    resolver: AddressResolver | None = None,
+) -> HTTPSRequestTarget:
+    """Validate an HTTPS URL and its current resolved addresses.
+
+    The URL is parsed and normalized first. Hostname targets are resolved and
+    every answer is checked against the outbound address policy. IP literals
+    are already checked by URL parsing and do not trigger DNS resolution.
+    This function is a point-in-time preflight check; request execution still
+    performs fresh DNS resolution and address validation immediately before
+    connecting.
+
+    Args:
+        url: An absolute HTTPS URL.
+        resolver: Optional resolver used for hostname validation.
+
+    Returns:
+        The validated and normalized request target.
+
+    Raises:
+        HTTPSPolicyError: If URL parsing or address-policy checks fail.
+        HTTPSTransportError: If hostname resolution fails.
+    """
+
+    target = parse_https_url(url)
+    if target.ip_address is not None:
+        return target
+
+    active_resolver = resolver or SystemAddressResolver()
+    _resolve_and_validate(active_resolver, target.hostname, target.port)
+    return target
+
+
 def _in_any_network(address: IPAddress, networks: Iterable[_IPNetwork]) -> bool:
     return any(address in network for network in networks if address.version == network.version)
 
@@ -564,6 +604,22 @@ def validate_resolved_addresses(addresses: Iterable[ResolvedAddress]) -> tuple[R
     if unsafe_errors:
         raise unsafe_errors[0]
     return tuple(safe_addresses)
+
+
+def _resolve_and_validate(
+    resolver: AddressResolver,
+    hostname: str,
+    port: int,
+) -> tuple[ResolvedAddress, ...]:
+    try:
+        addresses = tuple(resolver.resolve(hostname, port))
+    except HTTPSSecurityError:
+        raise
+    except Exception as error:
+        raise _transport_error(DNS_RESOLUTION_FAILED, error) from error
+    if not addresses:
+        raise HTTPSTransportError(DNS_NO_ADDRESSES)
+    return validate_resolved_addresses(addresses)
 
 
 @dataclass(frozen=True, slots=True)
@@ -992,16 +1048,7 @@ class SafeHTTPSClient:
     def _resolve(self, target: HTTPSRequestTarget) -> tuple[ResolvedAddress, ...]:
         if target.ip_address is not None:
             return (validate_address(ResolvedAddress.from_ip(target.ip_address, target.port)),)
-
-        try:
-            addresses = tuple(self.resolver.resolve(target.hostname, target.port))
-        except HTTPSSecurityError:
-            raise
-        except Exception as error:
-            raise _transport_error(DNS_RESOLUTION_FAILED, error) from error
-        if not addresses:
-            raise HTTPSTransportError(DNS_NO_ADDRESSES)
-        return validate_resolved_addresses(addresses)
+        return _resolve_and_validate(self.resolver, target.hostname, target.port)
 
     def _wrap_tls(self, raw_socket: socket.socket, hostname: str) -> ssl.SSLSocket:
         try:
@@ -1093,5 +1140,6 @@ __all__ = [
     "USERINFO_NOT_ALLOWED",
     "parse_https_url",
     "validate_address",
+    "validate",
     "validate_resolved_addresses",
 ]

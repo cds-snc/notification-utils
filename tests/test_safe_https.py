@@ -54,6 +54,7 @@ from notifications_utils.safe_https import (
     SocketAddressConnector,
     SystemAddressResolver,
     parse_https_url,
+    validate,
     validate_address,
     validate_resolved_addresses,
 )
@@ -254,6 +255,234 @@ def test_parse_https_url_normalizes_public_ipv6_literal():
 
     assert target.ip_address == ipaddress.ip_address("2001:4860:4860::8888")
     assert target.host_header == "[2001:4860:4860::8888]"
+
+
+def test_validate_hostname_returns_normalized_target_without_opening_connection(monkeypatch):
+    resolver = FakeResolver([("93.184.216.34",)])
+    monkeypatch.setattr(
+        safe_https.http.client,
+        "HTTPConnection",
+        lambda *args, **kwargs: pytest.fail("HTTP connection must not be created by validate"),
+    )
+    monkeypatch.setattr(
+        safe_https.SocketAddressConnector,
+        "connect",
+        lambda *args, **kwargs: pytest.fail("connector must not be used by validate"),
+    )
+    monkeypatch.setattr(
+        safe_https,
+        "_default_ssl_context",
+        lambda: pytest.fail("TLS context must not be created by validate"),
+    )
+
+    target = validate("https://Example.COM:8443/hook", resolver=resolver)
+
+    assert target.hostname == "example.com"
+    assert target.port == 8443
+    assert target.path == "/hook"
+    assert target.query == ""
+    assert resolver.calls == [("example.com", 8443)]
+
+
+def test_validate_uses_injected_resolver_without_constructing_system_resolver(monkeypatch):
+    resolver = FakeResolver([("93.184.216.34",)])
+    monkeypatch.setattr(
+        safe_https,
+        "SystemAddressResolver",
+        lambda: pytest.fail("SystemAddressResolver must not be used when resolver is injected"),
+    )
+
+    target = validate("https://example.com/hook", resolver=resolver)
+
+    assert target.hostname == "example.com"
+    assert resolver.calls == [("example.com", 443)]
+
+
+def test_validate_uses_system_resolver_when_no_resolver_is_injected(monkeypatch):
+    calls = []
+
+    class RecordingResolver:
+        def __init__(self):
+            calls.append(("init",))
+
+        def resolve(self, hostname, port):
+            calls.append((hostname, port))
+            return (ResolvedAddress.from_ip("93.184.216.34", port),)
+
+    monkeypatch.setattr(safe_https, "SystemAddressResolver", RecordingResolver)
+
+    target = validate("https://Example.COM:8443/hook")
+
+    assert target.hostname == "example.com"
+    assert target.port == 8443
+    assert calls == [("init",), ("example.com", 8443)]
+
+
+@pytest.mark.parametrize(
+    ("url", "code"),
+    [
+        ("http://example.com/hook", UNSUPPORTED_SCHEME),
+        ("https://", INVALID_URL),
+        ("https://example.com:unknown/hook", INVALID_PORT),
+        ("https://user@example.com/hook", USERINFO_NOT_ALLOWED),
+        ("https://example.com/hook#fragment", FRAGMENT_NOT_ALLOWED),
+        ("https://example.com/%ZZ", AMBIGUOUS_ENCODING),
+        ("https://example..com/hook", INVALID_HOST),
+    ],
+)
+def test_validate_rejects_invalid_urls_before_resolution(url, code):
+    resolver = FakeResolver([("93.184.216.34",)])
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        validate(url, resolver=resolver)
+
+    assert error.value.code == code
+    assert resolver.calls == []
+
+
+def test_validate_accepts_public_ip_literals_without_resolution():
+    resolver = FakeResolver([("93.184.216.34",)])
+
+    target = validate("https://8.8.8.8:8443/hook", resolver=resolver)
+
+    assert target.hostname == "8.8.8.8"
+    assert target.port == 8443
+    assert target.path == "/hook"
+    assert target.ip_address == ipaddress.ip_address("8.8.8.8")
+    assert resolver.calls == []
+
+
+@pytest.mark.parametrize(
+    ("url", "code"),
+    [
+        ("https://10.0.0.1/hook", UNSAFE_ADDRESS),
+        ("https://127.0.0.1/hook", UNSAFE_ADDRESS),
+        ("https://169.254.169.254/hook", METADATA_ADDRESS),
+        ("https://[::1]/hook", UNSAFE_ADDRESS),
+        ("https://[::ffff:8.8.8.8]/hook", IPV4_MAPPED_IPV6),
+    ],
+)
+def test_validate_rejects_unsafe_ip_literals_without_resolution(url, code):
+    resolver = FakeResolver([("93.184.216.34",)])
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        validate(url, resolver=resolver)
+
+    assert error.value.code == code
+    assert resolver.calls == []
+
+
+def test_validate_accepts_hostname_with_multiple_safe_dns_answers():
+    resolver = FakeResolver([("93.184.216.34", "2001:4860:4860::8888")])
+
+    target = validate("https://callback.example/hook", resolver=resolver)
+
+    assert target.hostname == "callback.example"
+    assert target.port == 443
+    assert target.path == "/hook"
+    assert resolver.calls == [("callback.example", 443)]
+
+
+@pytest.mark.parametrize(
+    ("resolved_ip", "code"),
+    [
+        ("10.0.0.1", UNSAFE_ADDRESS),
+        ("169.254.169.254", METADATA_ADDRESS),
+        ("127.0.0.1", UNSAFE_ADDRESS),
+        ("169.254.1.1", UNSAFE_ADDRESS),
+        ("192.0.2.1", UNSAFE_ADDRESS),
+        ("::ffff:8.8.8.8", IPV4_MAPPED_IPV6),
+    ],
+)
+def test_validate_rejects_unsafe_dns_answers(resolved_ip, code):
+    resolver = FakeResolver([(resolved_ip,)])
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        validate("https://callback.example/hook", resolver=resolver)
+
+    assert error.value.code == code
+
+
+def test_validate_rejects_scoped_ipv6_dns_answers():
+    class ScopedResolver:
+        def resolve(self, hostname, port):
+            return (ResolvedAddress.from_ip("2001:4860:4860::8888", port, scope_id=2),)
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        validate("https://callback.example/hook", resolver=ScopedResolver())
+
+    assert error.value.code == UNSAFE_ADDRESS
+    assert error.value.details == {"address": "2001:4860:4860::8888", "reason": "scoped_address"}
+
+
+def test_validate_rejects_mixed_safe_and_unsafe_dns_answers():
+    resolver = FakeResolver([("93.184.216.34", "10.0.0.1")])
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        validate("https://callback.example/hook", resolver=resolver)
+
+    assert error.value.code == MIXED_DNS_ANSWERS
+    assert error.value.details == {"answer_count": 2, "unsafe_answer_count": 1}
+
+
+def test_validate_rejects_empty_dns_answers():
+    resolver = FakeResolver([()])
+
+    with pytest.raises(HTTPSTransportError) as error:
+        validate("https://callback.example/hook", resolver=resolver)
+
+    assert error.value.code == DNS_NO_ADDRESSES
+
+
+def test_validate_rejects_malformed_dns_answer_records():
+    class MalformedResolver:
+        def resolve(self, hostname, port):
+            return cast(tuple[ResolvedAddress, ...], ("93.184.216.34",))
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        validate("https://callback.example/hook", resolver=MalformedResolver())
+
+    assert error.value.code == INVALID_RESOLVED_ADDRESS
+
+
+def test_validate_propagates_resolver_security_errors_unchanged():
+    failure = HTTPSTransportError(DNS_NO_ADDRESSES, retryable=False)
+
+    with pytest.raises(HTTPSTransportError) as error:
+        validate("https://callback.example/hook", resolver=FakeResolver([("93.184.216.34",)], error=failure))
+
+    assert error.value is failure
+
+
+def test_validate_propagates_resolver_policy_errors_unchanged():
+    failure = HTTPSPolicyError(INVALID_RESOLVED_ADDRESS)
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        validate("https://callback.example/hook", resolver=FakeResolver([("93.184.216.34",)], error=failure))
+
+    assert error.value is failure
+
+
+def test_validate_maps_unexpected_resolver_errors_to_dns_resolution_failed():
+    resolver = FakeResolver([("93.184.216.34",)], error=RuntimeError("secret dns details"))
+
+    with pytest.raises(HTTPSTransportError) as error:
+        validate("https://callback.example/hook", resolver=resolver)
+
+    assert error.value.code == DNS_RESOLUTION_FAILED
+    assert error.value.details == {"exception_type": "RuntimeError"}
+    assert "secret" not in repr(error.value.details)
+
+
+def test_validate_preflight_does_not_replace_request_time_dns_validation(fake_http):
+    resolver = FakeResolver([("93.184.216.34",), ("93.184.216.35",)])
+    target = validate("https://callback.example/hook", resolver=resolver)
+    harness = make_client(resolver=resolver)
+
+    harness.client.request("GET", target)
+
+    assert resolver.calls == [("callback.example", 443), ("callback.example", 443)]
+    assert [str(call[0].address) for call in harness.connector.calls] == ["93.184.216.35"]
 
 
 @pytest.mark.parametrize(

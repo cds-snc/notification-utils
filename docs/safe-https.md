@@ -7,9 +7,10 @@ The safe HTTPS API in `notifications-utils` is framework-neutral and is intended
 Import the shared policy and transport directly from `notifications_utils.safe_https`:
 
 ```python
-from notifications_utils.safe_https import SafeHTTPSClient, parse_https_url
+from notifications_utils.safe_https import SafeHTTPSClient, parse_https_url, validate
 
 target = parse_https_url(endpoint_url)
+preflight = validate(endpoint_url)
 response = SafeHTTPSClient().request(
     "POST",
     target,
@@ -30,12 +31,21 @@ redirected = SafeHTTPSClient().request(
 The main entry points are:
 
 - `parse_https_url(url) -> HTTPSRequestTarget`: pure HTTPS parsing and target normalization.
+- `validate(url, resolver=None) -> HTTPSRequestTarget`: point-in-time URL/DNS/address-policy preflight validation without opening a socket or sending an HTTP request.
 - `validate_address(address)` and `validate_resolved_addresses(addresses)`: pure address policy checks.
 - `SafeHTTPSClient.request(method, target, headers, body, timeout, max_response_bytes, follow_redirects, max_redirects, allow_cross_origin_redirects) -> HTTPSResponse`: one safe HTTPS exchange with optional bounded redirects.
 - `HTTPSResponse`: status code, reason, response headers, and fully read, size-bounded response body.
 - `AddressResolver` and `AddressConnector`: injectable resolver and numeric-socket seams for tests.
 - `SystemAddressResolver` and `SocketAddressConnector`: default production implementations.
 - `HTTPSPolicyError` and `HTTPSTransportError`: structured failure types.
+
+Preflight validation example:
+
+```python
+from notifications_utils.safe_https import validate
+
+target = validate("https://callback.example/hook")
+```
 
 The package does not depend on Flask, WTForms, Flask-Babel, request globals, application models, payload schemas, retry counts, or suspension policy.
 
@@ -46,6 +56,13 @@ URLs that need safety, including callback destinations, must use HTTPS and have 
 For hostnames, the transport performs a fresh uncached A/AAAA resolution immediately before each request. Every answer must be globally routable. Private, loopback, link-local, deprecated site-local (`fec0::/10`), metadata, reserved, multicast, unspecified, documentation, shared, and other non-global addresses are rejected. IPv4-mapped IPv6 answers are rejected. A mixture of safe and unsafe answers is rejected as `mixed_dns_answers`; the safe subset is never selected.
 
 Numeric literals receive the same address policy and do not trigger a second hostname lookup.
+
+`validate(url)` performs a point-in-time preflight check. It parses and
+normalizes the URL, resolves hostname targets, and validates every returned
+address without opening a TCP connection, performing TLS, making an HTTP
+request, or following redirects. A later `SafeHTTPSClient.request` call still
+performs a fresh DNS resolution and address validation immediately before
+connecting, because DNS results can change between validation and use.
 
 Request headers are validated before any network activity. Names and values must be strings, names must be unique ignoring case, and a caller-supplied `Host` header is rejected because the transport sets it from the validated target. Header names must be HTTP tokens (letters, digits, and ``!#$%&'*+-.^_`|~``), so names containing spaces, colons, control characters, or non-ASCII characters are rejected. Values must be ASCII and must not contain control characters other than horizontal tab. Violations are reported as `invalid_header`.
 
