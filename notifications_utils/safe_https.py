@@ -1,4 +1,27 @@
-"""Security primitives for caller-controlled outbound HTTPS requests."""
+"""Secure, policy-enforced HTTPS requests for caller-controlled destinations.
+
+The public functional API consists of :func:`parse_https_url`,
+:func:`validate_address`, and :func:`validate_resolved_addresses`. Use
+``parse_https_url`` to validate and normalize an HTTPS URL before passing the
+result to :meth:`SafeHTTPSClient.request`. Use the address validation
+functions when resolving or inspecting numeric socket addresses independently
+of a request.
+
+For a complete HTTPS exchange, construct :class:`SafeHTTPSClient` and call
+``request`` with either the original URL or an
+:class:`HTTPSRequestTarget`. The client resolves hostnames immediately before
+connecting, validates every resolved address, connects directly to the
+validated numeric address, verifies TLS, and returns an :class:`HTTPSResponse`.
+The default :class:`SystemAddressResolver` and
+:class:`SocketAddressConnector` can be replaced with implementations of
+:class:`AddressResolver` and :class:`AddressConnector` for tests.
+
+Policy violations raise :class:`HTTPSPolicyError`; DNS, connection, TLS, and
+HTTP failures raise :class:`HTTPSTransportError`. Both expose a stable
+``code``, ``category``, ``retryable`` flag, and safe structured ``details``.
+The exported names, including error-code constants and public classes, are
+listed in ``__all__``.
+"""
 
 from __future__ import annotations
 
@@ -52,6 +75,7 @@ INVALID_MAX_RESPONSE_BYTES = "invalid_max_response_bytes"
 INSECURE_TLS_CONTEXT = "insecure_tls_context"
 
 _HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _DEFAULT_HTTPS_PORT = 443
 _MIN_PORT = 1
@@ -98,6 +122,7 @@ _SPECIAL_USE_NETWORKS: tuple[_IPNetwork, ...] = (
     ipaddress.ip_network("3fff::/20"),
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fec0::/10"),
     ipaddress.ip_network("ff00::/8"),
 )
 
@@ -155,6 +180,17 @@ class ResolvedAddress:
 
     @classmethod
     def from_ip(cls, address: str | IPAddress, port: int = _DEFAULT_HTTPS_PORT, scope_id: int = 0) -> ResolvedAddress:
+        """Create a resolved address from an IPv4 or IPv6 address.
+
+        ``address`` may be an :mod:`ipaddress` object or its textual form.
+        The port must be in the range 1 through 65535. IPv6 scope identifiers
+        are not accepted in textual addresses; ``scope_id`` is retained only
+        for socket-address compatibility and is rejected by address policy
+        validation when non-zero.
+
+        Raises:
+            HTTPSPolicyError: If the address or port is malformed.
+        """
         if isinstance(address, str) and "%" in address:
             raise HTTPSPolicyError(INVALID_RESOLVED_ADDRESS)
         try:
@@ -248,8 +284,8 @@ def _require_ascii(code: str, *components: str) -> None:
         raise _policy_error(code)
 
 
-def _has_control_character(text: str, *, allowed: str = "") -> bool:
-    return any(_is_control_code(ord(character)) and character not in allowed for character in text)
+def _is_valid_header_value(value: str) -> bool:
+    return value.isascii() and not any(_is_control_code(ord(character)) and character != "\t" for character in value)
 
 
 def _validate_percent_encoding(component: str) -> None:
@@ -327,7 +363,23 @@ def _validate_url_characters(url: str) -> None:
 
 
 def parse_https_url(url: str) -> HTTPSRequestTarget:
-    """Parse and validate an HTTPS URL without performing DNS resolution."""
+    """Parse and normalize an HTTPS URL without performing DNS resolution.
+
+    The returned target contains the normalized hostname, port, path, query,
+    and host-header values used by :class:`SafeHTTPSClient`. Only HTTPS URLs
+    with an ASCII hostname, no userinfo or fragment, and unambiguous URL
+    encoding are accepted. IP-literal hosts are also checked against the
+    global-address policy.
+
+    Args:
+        url: An absolute HTTPS URL.
+
+    Returns:
+        The validated and normalized request target.
+
+    Raises:
+        HTTPSPolicyError: If the URL is malformed or violates HTTPS policy.
+    """
 
     if not isinstance(url, str) or not url:
         raise _policy_error(INVALID_URL)
@@ -421,7 +473,23 @@ def _address_reason(address: ResolvedAddress) -> str | None:
 
 
 def validate_address(address: ResolvedAddress) -> ResolvedAddress:
-    """Return ``address`` if it is a globally routable, non-special address."""
+    """Validate one resolved address against the outbound HTTPS policy.
+
+    Globally routable, non-special IPv4 and IPv6 addresses are returned
+    unchanged. Private, metadata, loopback, link-local, reserved, multicast,
+    unspecified, mapped, scoped, and otherwise non-global addresses are
+    rejected.
+
+    Args:
+        address: The numeric address and port to validate.
+
+    Returns:
+        The same address object when it is safe to use.
+
+    Raises:
+        HTTPSPolicyError: If the record is malformed or the address is not
+            permitted by the policy.
+    """
 
     if not isinstance(address, ResolvedAddress):
         raise _policy_error(INVALID_RESOLVED_ADDRESS)
@@ -436,7 +504,22 @@ def validate_address(address: ResolvedAddress) -> ResolvedAddress:
 
 
 def validate_resolved_addresses(addresses: Iterable[ResolvedAddress]) -> tuple[ResolvedAddress, ...]:
-    """Validate every resolver answer and return the safe addresses."""
+    """Validate all answers from one hostname resolution.
+
+    Every answer must be a valid, globally routable address. A mixture of safe
+    and unsafe answers is rejected rather than reduced to the safe subset, so
+    callers cannot accidentally bypass DNS rebinding or mixed-answer policy.
+
+    Args:
+        addresses: The complete set of numeric resolver answers.
+
+    Returns:
+        All validated addresses, preserving their input order.
+
+    Raises:
+        HTTPSPolicyError: If there are no answers, an answer is malformed, or
+            any answer violates the address policy.
+    """
 
     resolved_addresses = tuple(addresses)
     if not resolved_addresses:
@@ -579,7 +662,7 @@ def _read_limited_body(response: http.client.HTTPResponse, max_response_bytes: i
 
 
 def _validate_method(method: str) -> str:
-    if not isinstance(method, str) or not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", method):
+    if not isinstance(method, str) or not _HTTP_TOKEN.fullmatch(method):
         raise _policy_error(INVALID_METHOD)
     return method.upper()
 
@@ -597,9 +680,9 @@ def _validate_headers(headers: Mapping[str, str] | None, host_header: str) -> di
     normalized_headers: dict[str, str] = {}
     lower_names: set[str] = set()
     for name, value in header_items:
-        if not isinstance(name, str) or not isinstance(value, str) or not name:
+        if not isinstance(name, str) or not isinstance(value, str) or not _HTTP_TOKEN.fullmatch(name):
             raise _policy_error(INVALID_HEADER)
-        if _has_control_character(name) or _has_control_character(value, allowed="\t"):
+        if not _is_valid_header_value(value):
             raise _policy_error(INVALID_HEADER)
         if name.lower() == "host":
             raise _policy_error(HOST_HEADER_NOT_ALLOWED)
@@ -681,6 +764,29 @@ class SafeHTTPSClient:
         timeout: float = _DEFAULT_TIMEOUT_SECONDS,
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
     ) -> HTTPSResponse:
+        """Send one validated HTTPS request and fully read its response.
+
+        A string target is parsed with :func:`parse_https_url`; an existing
+        :class:`HTTPSRequestTarget` is validated again before network access.
+        The response body is bounded by ``max_response_bytes`` and redirects
+        are not followed.
+
+        Args:
+            method: An HTTP method token, such as ``"GET"`` or ``"POST"``.
+            target: An HTTPS URL or parsed request target.
+            headers: Optional ASCII request headers. ``Host`` is managed by
+                the client and cannot be supplied.
+            body: Optional UTF-8 string or bytes-like request body.
+            timeout: Positive socket and HTTP timeout in seconds.
+            max_response_bytes: Positive upper bound for the response body.
+
+        Returns:
+            The status, headers, and fully read response body.
+
+        Raises:
+            HTTPSPolicyError: If request inputs or the target violate policy.
+            HTTPSTransportError: If DNS, connection, TLS, or HTTP I/O fails.
+        """
         normalized_method = _validate_method(method)
         _validate_timeout(timeout)
         _validate_max_response_bytes(max_response_bytes)

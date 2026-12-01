@@ -35,11 +35,11 @@ The package does not depend on Flask, WTForms, Flask-Babel, request globals, app
 
 URLs that need safety, including callback destinations, must use HTTPS and have strict ASCII DNS labels or IPv4/IPv6 literals. The parser rejects unsupported schemes, userinfo, fragments, malformed ports, controls, backslashes, malformed percent encoding, encoded authority text, zone-scoped IPv6, invalid hosts, and non-ASCII hostnames. Unicode/IDNA hostnames are intentionally outside this API.
 
-For hostnames, the transport performs a fresh uncached A/AAAA resolution immediately before each request. Every answer must be globally routable. Private, loopback, link-local, metadata, reserved, multicast, unspecified, documentation, shared, and other non-global addresses are rejected. IPv4-mapped IPv6 answers are rejected. A mixture of safe and unsafe answers is rejected as `mixed_dns_answers`; the safe subset is never selected.
+For hostnames, the transport performs a fresh uncached A/AAAA resolution immediately before each request. Every answer must be globally routable. Private, loopback, link-local, deprecated site-local (`fec0::/10`), metadata, reserved, multicast, unspecified, documentation, shared, and other non-global addresses are rejected. IPv4-mapped IPv6 answers are rejected. A mixture of safe and unsafe answers is rejected as `mixed_dns_answers`; the safe subset is never selected.
 
 Numeric literals receive the same address policy and do not trigger a second hostname lookup.
 
-Request headers are validated before any network activity. Names and values must be strings, names must be unique ignoring case, and a caller-supplied `Host` header is rejected because the transport sets it from the validated target. Header names must not contain control characters, and values must not contain control characters other than horizontal tab; violations are reported as `invalid_header`.
+Request headers are validated before any network activity. Names and values must be strings, names must be unique ignoring case, and a caller-supplied `Host` header is rejected because the transport sets it from the validated target. Header names must be HTTP tokens (letters, digits, and ``!#$%&'*+-.^_`|~``), so names containing spaces, colons, control characters, or non-ASCII characters are rejected. Values must be ASCII and must not contain control characters other than horizontal tab. Violations are reported as `invalid_header`.
 
 ## Transport Guarantees
 

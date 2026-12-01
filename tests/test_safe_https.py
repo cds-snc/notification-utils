@@ -265,6 +265,9 @@ def test_parse_https_url_normalizes_public_ipv6_literal():
         ("::1", UNSAFE_ADDRESS),
         ("fc00::1", UNSAFE_ADDRESS),
         ("fe80::1", UNSAFE_ADDRESS),
+        ("fec0::", UNSAFE_ADDRESS),
+        ("fec0::1", UNSAFE_ADDRESS),
+        ("feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", UNSAFE_ADDRESS),
         ("2001:1::1", UNSAFE_ADDRESS),
         ("2001:20::1", UNSAFE_ADDRESS),
         ("2001:db8::1", UNSAFE_ADDRESS),
@@ -286,6 +289,23 @@ def test_validate_address_accepts_global_addresses(address):
     resolved = ResolvedAddress.from_ip(address)
 
     assert validate_address(resolved) == resolved
+
+
+def test_validate_address_rejects_every_ipv6_block_outside_global_unicast():
+    global_unicast = ipaddress.IPv6Network("2000::/3")
+    accepted = []
+    for block in range(1 << 10):
+        network = ipaddress.IPv6Network((block << 118, 10))
+        if network.subnet_of(global_unicast):
+            continue
+        for address in (network.network_address, network.network_address + 1, network.broadcast_address):
+            try:
+                validate_address(ResolvedAddress.from_ip(address))
+            except HTTPSPolicyError:
+                continue
+            accepted.append(str(address))
+
+    assert accepted == []
 
 
 def test_validate_address_rejects_malformed_resolver_record():
@@ -626,6 +646,7 @@ MAX_LENGTH_HOSTNAME = ".".join(["a" * 63] * 3 + ["a" * 61])
     [
         ("10.0.0.1", {"address": "10.0.0.1", "reason": "special_use"}),
         ("::1", {"address": "::1", "reason": "special_use"}),
+        ("fec0::1", {"address": "fec0::1", "reason": "special_use"}),
         ("2001::1", {"address": "2001::1", "reason": "private"}),
         ("4000::1", {"address": "4000::1", "reason": "reserved"}),
         ("169.254.169.254", {"address": "169.254.169.254"}),
@@ -916,6 +937,114 @@ def test_safe_client_allows_horizontal_tab_in_header_values(fake_http):
     harness.client.request("POST", "https://callback.example/hook", headers={"X-Test": "a\tb"})
 
     assert fake_http.instances[0].requests[0][3]["X-Test"] == "a\tb"
+
+
+class WireSocket:
+    """Records the bytes written by the real http.client and answers with an empty 200 response."""
+
+    def __init__(self):
+        self.sent = b""
+        self.closed = False
+
+    def sendall(self, data):
+        self.sent += bytes(data)
+
+    def makefile(self, mode):
+        return io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+
+    def close(self):
+        self.closed = True
+
+
+class WireConnector:
+    def __init__(self):
+        self.sockets = []
+
+    def connect(self, address, timeout):
+        self.sockets.append(WireSocket())
+        return self.sockets[-1]
+
+
+def make_wire_client():
+    connector = WireConnector()
+    client = SafeHTTPSClient(
+        resolver=FakeResolver([("93.184.216.34",)]),
+        connector=connector,
+        ssl_context=cast(ssl.SSLContext, FakeTLSContext()),
+    )
+    return client, connector
+
+
+ALL_HEADER_NAME_CHARACTERS = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+ALL_HEADER_VALUE_CHARACTERS = "".join(chr(code) for code in range(0x21, 0x7F)) + " \t" + "end"
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("X-Test", "value"),
+        ("X-Test", ""),
+        ("X-Test", "a\tb"),
+        ("X-Test", "a b"),
+        (ALL_HEADER_NAME_CHARACTERS, "value"),
+        ("X-Test", ALL_HEADER_VALUE_CHARACTERS),
+        ("Authorization", "Bearer abc.def-ghi_jkl"),
+    ],
+)
+def test_safe_client_serializes_accepted_headers_unchanged_on_the_wire(name, value):
+    client, connector = make_wire_client()
+
+    response = client.request("GET", "https://callback.example/hook", headers={name: value})
+
+    assert response.status_code == 200
+    assert f"\r\n{name}: {value}\r\n".encode("ascii") in connector.sockets[0].sent
+    assert connector.sockets[0].closed is True
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "X-\u00e9",
+        "\u4e2d",
+        "X-A: injected",
+        "X-A:",
+        ":X-A",
+        "X Test",
+        " X-Test",
+        "X-Test ",
+        "X/Test",
+        "X(Test)",
+        "X,Test",
+        "X;Test",
+        "X=Test",
+        "X@Test",
+        "X[Test]",
+        "X{Test}",
+        "X<Test>",
+        "X?Test",
+        'X"Test"',
+        "X\\Test",
+    ],
+)
+def test_safe_client_rejects_header_names_that_are_not_http_tokens(name):
+    client, connector = make_wire_client()
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        client.request("GET", "https://callback.example/hook", headers={name: "value"})
+
+    assert error.value.code == INVALID_HEADER
+    assert connector.sockets == []
+
+
+@pytest.mark.parametrize("value", ["\u4e2d", "caf\u00e9", "\u00ff", "bad\x80value", "bad\x9fvalue", "emoji \U0001f600"])
+def test_safe_client_rejects_non_ascii_header_values_before_network(value):
+    client, connector = make_wire_client()
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        client.request("GET", "https://callback.example/hook", headers={"X-Test": value})
+
+    assert error.value.code == INVALID_HEADER
+    assert connector.sockets == []
 
 
 def make_real_response(raw):
