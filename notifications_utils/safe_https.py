@@ -929,8 +929,11 @@ class SafeHTTPSClient:
                 max_response_bytes=max_response_bytes,
             )
             response = self._request_once(prepared)
+            if not follow_redirects or response.status_code not in _REDIRECT_STATUS_CODES:
+                return response
+
             location = _redirect_location(response.headers)
-            if not follow_redirects or response.status_code not in _REDIRECT_STATUS_CODES or location is None:
+            if location is None:
                 return response
 
             if redirects_followed >= max_redirects:

@@ -609,6 +609,52 @@ def test_safe_client_does_not_follow_unsupported_redirect_status(fake_http):
     assert len(fake_http.instances) == 1
 
 
+def test_safe_client_ignores_conflicting_location_headers_for_non_redirect_response(fake_http):
+    fake_http.response = FakeHTTPResponse(
+        status=200,
+        reason="OK",
+        headers=(("Location", "/next"), ("location", "/other")),
+        body=b"done",
+    )
+    harness = make_client()
+
+    response = harness.client.request("GET", "https://callback.example/start")
+
+    assert response.status_code == 200
+    assert response.body == b"done"
+    assert len(fake_http.instances) == 1
+
+
+def test_safe_client_ignores_conflicting_location_headers_when_redirects_disabled(fake_http):
+    fake_http.response = FakeHTTPResponse(
+        status=302,
+        reason="Found",
+        headers=(("Location", "/next"), ("location", "/other")),
+    )
+    harness = make_client()
+
+    response = harness.client.request("GET", "https://callback.example/start", follow_redirects=False)
+
+    assert response.status_code == 302
+    assert response.headers == (("Location", "/next"), ("location", "/other"))
+    assert len(fake_http.instances) == 1
+
+
+def test_safe_client_ignores_conflicting_location_headers_for_unsupported_redirect_status(fake_http):
+    fake_http.response = FakeHTTPResponse(
+        status=304,
+        reason="Not Modified",
+        headers=(("Location", "/next"), ("location", "/other")),
+    )
+    harness = make_client()
+
+    response = harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+
+    assert response.status_code == 304
+    assert response.headers == (("Location", "/next"), ("location", "/other"))
+    assert len(fake_http.instances) == 1
+
+
 def test_safe_client_returns_supported_redirect_without_location(fake_http):
     fake_http.response = FakeHTTPResponse(status=302, reason="Found")
     harness = make_client()

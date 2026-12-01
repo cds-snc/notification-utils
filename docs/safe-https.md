@@ -90,4 +90,4 @@ Every `HTTPSSecurityError` exposes:
 
 Tests should inject a resolver implementing `resolve(hostname, port)` and a connector implementing `connect(address, timeout)`. The connector receives a `ResolvedAddress` whose `sockaddr` is the exact numeric endpoint that passed policy. A test TLS context may record `server_hostname`; production contexts must retain certificate verification and hostname checking.
 
-Consumers must use this transport for callback delivery and other caller-controlled HTTPS requests. Ordinary HTTP clients and redirect-following requests must not be used, because they can re-resolve hostnames, honor ambient proxies, or follow a redirect to a destination that was never policy-checked.
+Consumers must use this transport rather than ordinary HTTP clients for caller-controlled HTTPS requests. If redirects are required, enable this module's policy-controlled redirect handling explicitly; do not use a generic client that follows redirects without repeating URL, DNS, address, and TLS validation.
