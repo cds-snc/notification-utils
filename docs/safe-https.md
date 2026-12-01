@@ -17,13 +17,21 @@ response = SafeHTTPSClient().request(
     body=payload,
     timeout=10.0,
 )
+
+# Redirects are opt-in and bounded.
+redirected = SafeHTTPSClient().request(
+    "GET",
+    "https://third-party.example/start",
+    follow_redirects=True,
+    max_redirects=5,
+)
 ```
 
 The main entry points are:
 
 - `parse_https_url(url) -> HTTPSRequestTarget`: pure HTTPS parsing and target normalization.
 - `validate_address(address)` and `validate_resolved_addresses(addresses)`: pure address policy checks.
-- `SafeHTTPSClient.request(method, target, headers, body, timeout, max_response_bytes) -> HTTPSResponse`: one safe HTTPS exchange.
+- `SafeHTTPSClient.request(method, target, headers, body, timeout, max_response_bytes, follow_redirects, max_redirects, allow_cross_origin_redirects) -> HTTPSResponse`: one safe HTTPS exchange with optional bounded redirects.
 - `HTTPSResponse`: status code, reason, response headers, and fully read, size-bounded response body.
 - `AddressResolver` and `AddressConnector`: injectable resolver and numeric-socket seams for tests.
 - `SystemAddressResolver` and `SocketAddressConnector`: default production implementations.
@@ -51,7 +59,13 @@ TLS uses certificate verification and hostname checking with the existing `certi
 - The HTTP `Host` header.
 - The logical hostname passed to the HTTP exchange.
 
-Redirects are disabled. A 3xx response is returned to the caller and never followed. HTTP status handling, application payload format, retries, and suspension remain consumer responsibilities.
+Redirects are disabled by default. A 3xx response is returned to the caller unless `follow_redirects=True`.
+
+When enabled, redirects are followed only for `301`, `302`, `303`, `307`, and `308`. The redirect limit is bounded by `max_redirects` (default `5`). Relative and absolute `Location` values are supported. Each redirect hop repeats the same protection pipeline: parse target, resolve DNS immediately before connecting, validate every resolver answer, connect by numeric address, and re-run TLS hostname/certificate validation.
+
+Cross-origin redirects are blocked unless `allow_cross_origin_redirects=True`. If cross-origin redirects are allowed, `Authorization`, `Proxy-Authorization`, and `Cookie` headers are stripped before the cross-origin hop, and `Host` is always rebuilt from the validated redirect target.
+
+Allowing redirects to arbitrary destinations can still expose application data. Only opt in when the redirect chain and remote trust boundary are acceptable for your integration.
 
 Response bodies are bounded so that an untrusted endpoint cannot exhaust the memory of the calling process. `max_response_bytes` defaults to 1 MiB (1,048,576 bytes) and must be a positive integer; there is no unbounded mode, and callers that expect larger responses pass a larger limit. A response whose declared `Content-Length` exceeds the limit is rejected without reading its body. Otherwise at most `max_response_bytes + 1` bytes are read, which also bounds chunked responses. An oversized response raises `response_too_large` rather than returning a truncated body.
 
@@ -68,9 +82,9 @@ Every `HTTPSSecurityError` exposes:
 
 `HTTPSPolicyError` failures are permanent and have `retryable == False`. Policy identifiers are:
 
-`invalid_url`, `unsupported_scheme`, `userinfo_not_allowed`, `fragment_not_allowed`, `ambiguous_encoding`, `invalid_host`, `non_ascii_hostname`, `invalid_port`, `invalid_resolved_address`, `no_addresses`, `unsafe_address`, `metadata_address`, `ipv4_mapped_ipv6`, `mixed_dns_answers`, `invalid_method`, `invalid_header`, `host_header_not_allowed`, `invalid_body`, `invalid_timeout`, `invalid_max_response_bytes`, and `insecure_tls_context`.
+`invalid_url`, `unsupported_scheme`, `userinfo_not_allowed`, `fragment_not_allowed`, `ambiguous_encoding`, `invalid_host`, `non_ascii_hostname`, `invalid_port`, `invalid_resolved_address`, `no_addresses`, `unsafe_address`, `metadata_address`, `ipv4_mapped_ipv6`, `mixed_dns_answers`, `invalid_method`, `invalid_header`, `host_header_not_allowed`, `invalid_body`, `invalid_timeout`, `invalid_max_response_bytes`, `invalid_follow_redirects`, `invalid_max_redirects`, `invalid_allow_cross_origin_redirects`, `cross_origin_redirect`, and `insecure_tls_context`.
 
-`HTTPSTransportError` identifiers are `dns_resolution_failed`, `dns_no_addresses`, `connection_failed`, `connection_timeout`, `tls_certificate_failed`, `tls_failed`, `http_io_failed`, `http_timeout`, `http_protocol_failed`, and `response_too_large`. DNS, connection, timeout, I/O, and handshake failures are retryable by default. Certificate verification failures and oversized responses are transport failures but are marked non-retryable. A response status code, including a 3xx or 5xx status, is not itself a transport exception.
+`HTTPSTransportError` identifiers are `dns_resolution_failed`, `dns_no_addresses`, `connection_failed`, `connection_timeout`, `tls_certificate_failed`, `tls_failed`, `http_io_failed`, `http_timeout`, `http_protocol_failed`, `response_too_large`, `redirect_limit_exceeded`, `redirect_loop`, and `redirect_location_invalid`. DNS, connection, timeout, I/O, and handshake failures are retryable by default. Certificate verification failures, oversized responses, and redirect-loop/limit failures are transport failures but are marked non-retryable. A response status code, including a 3xx or 5xx status, is not itself a transport exception.
 
 ## Testing Consumers
 

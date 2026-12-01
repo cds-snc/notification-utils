@@ -8,13 +8,23 @@ functions when resolving or inspecting numeric socket addresses independently
 of a request.
 
 For a complete HTTPS exchange, construct :class:`SafeHTTPSClient` and call
-``request`` with either the original URL or an
-:class:`HTTPSRequestTarget`. The client resolves hostnames immediately before
-connecting, validates every resolved address, connects directly to the
-validated numeric address, verifies TLS, and returns an :class:`HTTPSResponse`.
-The default :class:`SystemAddressResolver` and
-:class:`SocketAddressConnector` can be replaced with implementations of
-:class:`AddressResolver` and :class:`AddressConnector` for tests.
+``request`` with either the original URL or an :class:`HTTPSRequestTarget`.
+The client resolves hostnames immediately before connecting, validates every
+resolved address, connects directly to the validated numeric address, verifies
+TLS, and returns an :class:`HTTPSResponse`. The default
+:class:`SystemAddressResolver` and :class:`SocketAddressConnector` can be
+replaced with implementations of :class:`AddressResolver` and
+:class:`AddressConnector` for tests.
+
+Redirects are disabled by default and 3xx responses are returned unchanged.
+Set ``follow_redirects=True`` to enable bounded redirect handling for
+``301``, ``302``, ``303``, ``307``, and ``308`` responses. Relative and
+absolute ``Location`` values are supported. Each redirect hop is parsed as a
+fresh HTTPS target and then independently resolved, address-validated,
+connected, and TLS-validated. Redirect loops and excessive redirect chains are
+rejected. Cross-origin redirects are blocked by default and require explicit
+opt-in; when allowed, sensitive headers are stripped before the cross-origin
+hop.
 
 Policy violations raise :class:`HTTPSPolicyError`; DNS, connection, TLS, and
 HTTP failures raise :class:`HTTPSTransportError`. Both expose a stable
@@ -34,7 +44,7 @@ import ssl
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Iterable, Mapping, Protocol, TypeAlias
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import certifi
 
@@ -72,7 +82,14 @@ HOST_HEADER_NOT_ALLOWED = "host_header_not_allowed"
 INVALID_BODY = "invalid_body"
 INVALID_TIMEOUT = "invalid_timeout"
 INVALID_MAX_RESPONSE_BYTES = "invalid_max_response_bytes"
+INVALID_FOLLOW_REDIRECTS = "invalid_follow_redirects"
+INVALID_MAX_REDIRECTS = "invalid_max_redirects"
+INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS = "invalid_allow_cross_origin_redirects"
 INSECURE_TLS_CONTEXT = "insecure_tls_context"
+REDIRECT_LIMIT_EXCEEDED = "redirect_limit_exceeded"
+REDIRECT_LOOP = "redirect_loop"
+REDIRECT_LOCATION_INVALID = "redirect_location_invalid"
+CROSS_ORIGIN_REDIRECT = "cross_origin_redirect"
 
 _HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -83,6 +100,9 @@ _MAX_PORT = 65535
 _MAX_HOSTNAME_LENGTH = 253
 _DEFAULT_TIMEOUT_SECONDS = 10.0
 _DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
+_DEFAULT_MAX_REDIRECTS = 5
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_SENSITIVE_CROSS_ORIGIN_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
 _UNSUPPORTED_FAMILY = "unsupported_family"
 _FAMILY_MISMATCH = "family_mismatch"
 _MALFORMED_RECORD_REASONS = frozenset({_UNSUPPORTED_FAMILY, _FAMILY_MISMATCH, INVALID_PORT})
@@ -648,6 +668,21 @@ def _validate_max_response_bytes(max_response_bytes: int) -> None:
         raise _policy_error(INVALID_MAX_RESPONSE_BYTES)
 
 
+def _validate_follow_redirects(follow_redirects: bool) -> None:
+    if not isinstance(follow_redirects, bool):
+        raise _policy_error(INVALID_FOLLOW_REDIRECTS)
+
+
+def _validate_max_redirects(max_redirects: int) -> None:
+    if not isinstance(max_redirects, int) or isinstance(max_redirects, bool) or max_redirects < 0:
+        raise _policy_error(INVALID_MAX_REDIRECTS)
+
+
+def _validate_allow_cross_origin_redirects(allow_cross_origin_redirects: bool) -> None:
+    if not isinstance(allow_cross_origin_redirects, bool):
+        raise _policy_error(INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS)
+
+
 def _response_too_large(max_response_bytes: int) -> HTTPSTransportError:
     return HTTPSTransportError(RESPONSE_TOO_LARGE, retryable=False, details={"max_response_bytes": max_response_bytes})
 
@@ -667,7 +702,7 @@ def _validate_method(method: str) -> str:
     return method.upper()
 
 
-def _validate_headers(headers: Mapping[str, str] | None, host_header: str) -> dict[str, str]:
+def _validate_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
     header_items: tuple[tuple[str, str], ...]
     if headers is None:
         header_items = ()
@@ -691,8 +726,65 @@ def _validate_headers(headers: Mapping[str, str] | None, host_header: str) -> di
             raise _policy_error(INVALID_HEADER)
         lower_names.add(lower_name)
         normalized_headers[name] = value
+    return normalized_headers
+
+
+def _headers_with_host(headers: Mapping[str, str], host_header: str) -> dict[str, str]:
+    normalized_headers = dict(headers)
     normalized_headers["Host"] = host_header
     return normalized_headers
+
+
+def _strip_cross_origin_sensitive_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    return {name: value for name, value in headers.items() if name.lower() not in _SENSITIVE_CROSS_ORIGIN_HEADERS}
+
+
+def _origin_for_target(target: HTTPSRequestTarget) -> tuple[str, str, int]:
+    return (target.scheme, target.hostname, target.port)
+
+
+def _origin_to_string(origin: tuple[str, str, int]) -> str:
+    scheme, hostname, port = origin
+    return f"{scheme}://{hostname}:{port}"
+
+
+def _absolute_url_for_target(target: HTTPSRequestTarget) -> str:
+    host = f"[{target.hostname}]" if isinstance(target.ip_address, ipaddress.IPv6Address) else target.hostname
+    netloc = f"{host}:{target.port}" if target.explicit_port else host
+    return urlunsplit((target.scheme, netloc, target.path, target.query, ""))
+
+
+def _redirect_key(target: HTTPSRequestTarget) -> tuple[str, str, int, str, str]:
+    return (target.scheme, target.hostname, target.port, target.path, target.query)
+
+
+def _redirect_location(headers: tuple[tuple[str, str], ...]) -> str | None:
+    redirect_locations = [value.strip() for name, value in headers if name.lower() == "location"]
+    if not redirect_locations:
+        return None
+
+    unique_locations = set(redirect_locations)
+    if len(unique_locations) > 1:
+        raise HTTPSTransportError(
+            REDIRECT_LOCATION_INVALID,
+            retryable=False,
+            details={"reason": "conflicting_location_headers"},
+        )
+
+    location = redirect_locations[0]
+    return location if location else None
+
+
+def _redirect_target(current_target: HTTPSRequestTarget, location: str) -> HTTPSRequestTarget:
+    return parse_https_url(urljoin(_absolute_url_for_target(current_target), location))
+
+
+def _redirect_method_and_body(status_code: int, method: str, body: bytes | None) -> tuple[str, bytes | None]:
+    if status_code == 303 and method != "HEAD":
+        return "GET", None
+    if status_code in {301, 302} and method == "POST":
+        return "GET", None
+    return method, body
 
 
 def _normalize_body(body: bytes | bytearray | memoryview | str | None) -> bytes | None:
@@ -763,13 +855,34 @@ class SafeHTTPSClient:
         body: bytes | bytearray | memoryview | str | None = None,
         timeout: float = _DEFAULT_TIMEOUT_SECONDS,
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        follow_redirects: bool = False,
+        max_redirects: int = _DEFAULT_MAX_REDIRECTS,
+        allow_cross_origin_redirects: bool = False,
     ) -> HTTPSResponse:
         """Send one validated HTTPS request and fully read its response.
 
         A string target is parsed with :func:`parse_https_url`; an existing
         :class:`HTTPSRequestTarget` is validated again before network access.
-        The response body is bounded by ``max_response_bytes`` and redirects
-        are not followed.
+        The response body is bounded by ``max_response_bytes``. Redirects are
+        disabled by default. When ``follow_redirects=True``, redirects are
+        followed only for ``301``, ``302``, ``303``, ``307``, and ``308`` up
+        to ``max_redirects`` hops with loop detection. Relative ``Location``
+        values are resolved against the current request URL.
+
+        For redirect methods:
+
+        - ``307`` and ``308`` preserve method and body.
+        - ``303`` preserves ``HEAD`` and converts every other method to
+          ``GET`` with no body.
+        - ``301`` and ``302`` convert ``POST`` to ``GET`` with no body,
+          preserve ``GET`` and ``HEAD``, and otherwise preserve method/body.
+
+        Every followed hop performs fresh parsing, DNS resolution, address
+        validation, direct numeric connection, and TLS hostname/certificate
+        verification. Cross-origin redirects are blocked unless
+        ``allow_cross_origin_redirects=True``. When a cross-origin redirect is
+        allowed, ``Authorization``, ``Proxy-Authorization``, and ``Cookie``
+        headers are stripped before the redirected request.
 
         Args:
             method: An HTTP method token, such as ``"GET"`` or ``"POST"``.
@@ -779,30 +892,83 @@ class SafeHTTPSClient:
             body: Optional UTF-8 string or bytes-like request body.
             timeout: Positive socket and HTTP timeout in seconds.
             max_response_bytes: Positive upper bound for the response body.
+            follow_redirects: Whether to follow supported redirect responses.
+            max_redirects: Maximum number of redirects to follow.
+            allow_cross_origin_redirects: Whether redirects may change origin.
 
         Returns:
             The status, headers, and fully read response body.
 
         Raises:
-            HTTPSPolicyError: If request inputs or the target violate policy.
-            HTTPSTransportError: If DNS, connection, TLS, or HTTP I/O fails.
+            HTTPSPolicyError: If inputs, targets, or redirect policies violate
+                HTTPS policy.
+            HTTPSTransportError: If DNS, connection, TLS, HTTP I/O, or
+                redirect exchange handling fails.
         """
         normalized_method = _validate_method(method)
         _validate_timeout(timeout)
         _validate_max_response_bytes(max_response_bytes)
-        request_target = _validate_target(parse_https_url(target) if isinstance(target, str) else target)
-        prepared = _PreparedRequest(
-            method=normalized_method,
-            target=request_target,
-            headers=_validate_headers(headers, request_target.host_header),
-            body=_normalize_body(body),
-            timeout=timeout,
-            max_response_bytes=max_response_bytes,
-        )
+        _validate_follow_redirects(follow_redirects)
+        _validate_max_redirects(max_redirects)
+        _validate_allow_cross_origin_redirects(allow_cross_origin_redirects)
 
-        addresses = self._resolve(prepared.target)
-        raw_socket = self._connect(addresses, prepared.timeout)
-        return self._request_over_socket(raw_socket, prepared)
+        current_target = _validate_target(parse_https_url(target) if isinstance(target, str) else target)
+        current_method = normalized_method
+        current_body = _normalize_body(body)
+        current_headers = _validate_headers(headers)
+        redirects_followed = 0
+        visited_redirects = {_redirect_key(current_target)}
+
+        while True:
+            prepared = _PreparedRequest(
+                method=current_method,
+                target=current_target,
+                headers=_headers_with_host(current_headers, current_target.host_header),
+                body=current_body,
+                timeout=timeout,
+                max_response_bytes=max_response_bytes,
+            )
+            response = self._request_once(prepared)
+            location = _redirect_location(response.headers)
+            if not follow_redirects or response.status_code not in _REDIRECT_STATUS_CODES or location is None:
+                return response
+
+            if redirects_followed >= max_redirects:
+                raise HTTPSTransportError(
+                    REDIRECT_LIMIT_EXCEEDED,
+                    retryable=False,
+                    details={"max_redirects": max_redirects},
+                )
+
+            next_target = _redirect_target(current_target, location)
+            current_origin = _origin_for_target(current_target)
+            next_origin = _origin_for_target(next_target)
+            if current_origin != next_origin:
+                if not allow_cross_origin_redirects:
+                    raise _policy_error(
+                        CROSS_ORIGIN_REDIRECT,
+                        source_origin=_origin_to_string(current_origin),
+                        redirect_origin=_origin_to_string(next_origin),
+                    )
+                current_headers = _strip_cross_origin_sensitive_headers(current_headers)
+
+            next_redirect_key = _redirect_key(next_target)
+            if next_redirect_key in visited_redirects:
+                raise HTTPSTransportError(
+                    REDIRECT_LOOP,
+                    retryable=False,
+                    details={"target": _absolute_url_for_target(next_target)},
+                )
+            visited_redirects.add(next_redirect_key)
+
+            current_method, current_body = _redirect_method_and_body(response.status_code, current_method, current_body)
+            current_target = next_target
+            redirects_followed += 1
+
+    def _request_once(self, request: _PreparedRequest) -> HTTPSResponse:
+        addresses = self._resolve(request.target)
+        raw_socket = self._connect(addresses, request.timeout)
+        return self._request_over_socket(raw_socket, request)
 
     def _connect(self, addresses: Iterable[ResolvedAddress], timeout: float) -> socket.socket:
         last_connection_error: HTTPSTransportError | None = None
@@ -894,6 +1060,9 @@ __all__ = [
     "INVALID_HOST",
     "INVALID_HEADER",
     "INSECURE_TLS_CONTEXT",
+    "INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS",
+    "INVALID_FOLLOW_REDIRECTS",
+    "INVALID_MAX_REDIRECTS",
     "INVALID_MAX_RESPONSE_BYTES",
     "INVALID_METHOD",
     "INVALID_PORT",
@@ -905,6 +1074,10 @@ __all__ = [
     "MIXED_DNS_ANSWERS",
     "NO_ADDRESSES",
     "NON_ASCII_HOSTNAME",
+    "CROSS_ORIGIN_REDIRECT",
+    "REDIRECT_LIMIT_EXCEEDED",
+    "REDIRECT_LOCATION_INVALID",
+    "REDIRECT_LOOP",
     "RESPONSE_TOO_LARGE",
     "ResolvedAddress",
     "SafeHTTPSClient",

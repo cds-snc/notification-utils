@@ -12,6 +12,7 @@ from notifications_utils.safe_https import (
     AMBIGUOUS_ENCODING,
     CONNECTION_FAILED,
     CONNECTION_TIMEOUT,
+    CROSS_ORIGIN_REDIRECT,
     DNS_NO_ADDRESSES,
     DNS_RESOLUTION_FAILED,
     FRAGMENT_NOT_ALLOWED,
@@ -20,9 +21,12 @@ from notifications_utils.safe_https import (
     HTTP_PROTOCOL_FAILED,
     HTTP_TIMEOUT,
     INSECURE_TLS_CONTEXT,
+    INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS,
     INVALID_BODY,
+    INVALID_FOLLOW_REDIRECTS,
     INVALID_HEADER,
     INVALID_HOST,
+    INVALID_MAX_REDIRECTS,
     INVALID_MAX_RESPONSE_BYTES,
     INVALID_METHOD,
     INVALID_PORT,
@@ -34,6 +38,9 @@ from notifications_utils.safe_https import (
     MIXED_DNS_ANSWERS,
     NO_ADDRESSES,
     NON_ASCII_HOSTNAME,
+    REDIRECT_LIMIT_EXCEEDED,
+    REDIRECT_LOCATION_INVALID,
+    REDIRECT_LOOP,
     RESPONSE_TOO_LARGE,
     TLS_CERTIFICATE_FAILED,
     TLS_FAILED,
@@ -145,6 +152,7 @@ class FakeHTTPResponse:
 class FakeHTTPConnection:
     instances: list["FakeHTTPConnection"] = []
     response = FakeHTTPResponse()
+    responses: list[FakeHTTPResponse] | None = None
     request_error = None
 
     def __init__(self, host, port, timeout):
@@ -162,6 +170,10 @@ class FakeHTTPConnection:
             raise self.__class__.request_error
 
     def getresponse(self):
+        if self.__class__.responses is not None:
+            if not self.__class__.responses:
+                raise AssertionError("no fake HTTP response configured")
+            return self.__class__.responses.pop(0)
         return self.__class__.response
 
     def close(self):
@@ -172,6 +184,7 @@ class FakeHTTPConnection:
 def fake_http(monkeypatch):
     FakeHTTPConnection.instances = []
     FakeHTTPConnection.response = FakeHTTPResponse()
+    FakeHTTPConnection.responses = None
     FakeHTTPConnection.request_error = None
     monkeypatch.setattr(safe_https.http.client, "HTTPConnection", FakeHTTPConnection)
     return FakeHTTPConnection
@@ -558,6 +571,392 @@ def test_safe_client_returns_redirect_without_following_it(fake_http):
     assert len(fake_http.instances[0].requests) == 1
 
 
+def test_safe_client_follows_relative_redirect_when_enabled(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "/next"),)),
+        FakeHTTPResponse(status=200, reason="OK", body=b"done"),
+    ]
+    harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
+
+    response = harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+
+    assert response.status_code == 200
+    assert [request[1] for request in [connection.requests[0] for connection in fake_http.instances]] == ["/start", "/next"]
+    assert harness.resolver.calls == [("callback.example", 443), ("callback.example", 443)]
+    assert [str(call[0].address) for call in harness.connector.calls] == ["93.184.216.34", "93.184.216.35"]
+
+
+def test_safe_client_follows_absolute_https_redirect_when_enabled(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=301, reason="Moved Permanently", headers=(("Location", "https://callback.example/next"),)),
+        FakeHTTPResponse(status=200, reason="OK", body=b"done"),
+    ]
+    harness = make_client()
+
+    response = harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+
+    assert response.status_code == 200
+    assert [request[1] for request in [connection.requests[0] for connection in fake_http.instances]] == ["/start", "/next"]
+
+
+def test_safe_client_does_not_follow_unsupported_redirect_status(fake_http):
+    fake_http.response = FakeHTTPResponse(status=304, reason="Not Modified", headers=(("Location", "/next"),))
+    harness = make_client()
+
+    response = harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+
+    assert response.status_code == 304
+    assert len(fake_http.instances) == 1
+
+
+def test_safe_client_returns_supported_redirect_without_location(fake_http):
+    fake_http.response = FakeHTTPResponse(status=302, reason="Found")
+    harness = make_client()
+
+    response = harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+
+    assert response.status_code == 302
+    assert len(fake_http.instances) == 1
+
+
+def test_safe_client_rejects_conflicting_redirect_locations(fake_http):
+    fake_http.response = FakeHTTPResponse(
+        status=302,
+        reason="Found",
+        headers=(("Location", "/next"), ("location", "/other")),
+    )
+    harness = make_client()
+
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+
+    assert error.value.code == REDIRECT_LOCATION_INVALID
+    assert error.value.category == "transport"
+    assert error.value.retryable is False
+    assert error.value.details == {"reason": "conflicting_location_headers"}
+
+
+@pytest.mark.parametrize(
+    ("location", "code"),
+    [
+        ("http://other.example/next", UNSUPPORTED_SCHEME),
+        ("https://other.example/next#fragment", FRAGMENT_NOT_ALLOWED),
+        ("https://user@other.example/next", USERINFO_NOT_ALLOWED),
+        ("/next%ZZ", AMBIGUOUS_ENCODING),
+        ("https://127.0.0.1/next", UNSAFE_ADDRESS),
+    ],
+)
+def test_safe_client_rejects_unsafe_redirect_targets(fake_http, location, code):
+    fake_http.response = FakeHTTPResponse(status=302, reason="Found", headers=(("Location", location),))
+    harness = make_client()
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+
+    assert error.value.code == code
+    assert len(fake_http.instances) == 1
+
+
+def test_safe_client_revalidates_dns_and_address_policy_for_redirect_targets(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "https://other.example/next"),)),
+        FakeHTTPResponse(status=200, reason="OK", body=b"done"),
+    ]
+    harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
+
+    response = harness.client.request(
+        "GET",
+        "https://callback.example/start",
+        follow_redirects=True,
+        allow_cross_origin_redirects=True,
+    )
+
+    assert response.status_code == 200
+    assert harness.resolver.calls == [("callback.example", 443), ("other.example", 443)]
+    assert [str(call[0].address) for call in harness.connector.calls] == ["93.184.216.34", "93.184.216.35"]
+
+
+def test_safe_client_rejects_mixed_dns_answers_for_redirect_targets(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "https://other.example/next"),)),
+    ]
+    harness = make_client((("93.184.216.34",), ("93.184.216.35", "10.0.0.1")))
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        harness.client.request(
+            "GET",
+            "https://callback.example/start",
+            follow_redirects=True,
+            allow_cross_origin_redirects=True,
+        )
+
+    assert error.value.code == MIXED_DNS_ANSWERS
+    assert harness.resolver.calls == [("callback.example", 443), ("other.example", 443)]
+    assert len(harness.connector.calls) == 1
+
+
+def test_safe_client_uses_redirect_hostname_for_tls_sni(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "https://other.example/next"),)),
+        FakeHTTPResponse(status=200, reason="OK", body=b"done"),
+    ]
+    harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
+
+    harness.client.request(
+        "GET",
+        "https://callback.example/start",
+        follow_redirects=True,
+        allow_cross_origin_redirects=True,
+    )
+
+    assert harness.tls_context.calls == [
+        (harness.connector.sockets[0], "callback.example"),
+        (harness.connector.sockets[1], "other.example"),
+    ]
+
+
+def test_safe_client_enforces_redirect_limit(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "/a"),)),
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "/b"),)),
+    ]
+    harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
+
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client.request("GET", "https://callback.example/start", follow_redirects=True, max_redirects=1)
+
+    assert error.value.code == REDIRECT_LIMIT_EXCEEDED
+    assert error.value.category == "transport"
+    assert error.value.retryable is False
+    assert error.value.details == {"max_redirects": 1}
+    assert len(fake_http.instances) == 2
+
+
+def test_safe_client_detects_redirect_loops(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "/a"),)),
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "/start"),)),
+    ]
+    harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
+
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client.request("GET", "https://callback.example/start", follow_redirects=True, max_redirects=5)
+
+    assert error.value.code == REDIRECT_LOOP
+    assert error.value.category == "transport"
+    assert error.value.retryable is False
+    assert len(fake_http.instances) == 2
+
+
+@pytest.mark.parametrize("status_code", [307, 308])
+def test_safe_client_preserves_method_and_body_on_preserving_redirects(fake_http, status_code):
+    fake_http.responses = [
+        FakeHTTPResponse(status=status_code, reason="Redirect", headers=(("Location", "/next"),)),
+        FakeHTTPResponse(status=200, reason="OK"),
+    ]
+    harness = make_client()
+
+    harness.client.request("PATCH", "https://callback.example/start", body=b"payload", follow_redirects=True)
+
+    assert fake_http.instances[0].requests[0][0:3] == ("PATCH", "/start", b"payload")
+    assert fake_http.instances[1].requests[0][0:3] == ("PATCH", "/next", b"payload")
+
+
+def test_safe_client_converts_303_post_to_get_and_drops_body(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=303, reason="See Other", headers=(("Location", "/next"),)),
+        FakeHTTPResponse(status=200, reason="OK"),
+    ]
+    harness = make_client()
+
+    harness.client.request("POST", "https://callback.example/start", body=b"payload", follow_redirects=True)
+
+    assert fake_http.instances[1].requests[0][0:3] == ("GET", "/next", None)
+
+
+def test_safe_client_preserves_head_for_303(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=303, reason="See Other", headers=(("Location", "/next"),)),
+        FakeHTTPResponse(status=200, reason="OK"),
+    ]
+    harness = make_client()
+
+    harness.client.request("HEAD", "https://callback.example/start", follow_redirects=True)
+
+    assert fake_http.instances[1].requests[0][0] == "HEAD"
+
+
+@pytest.mark.parametrize(
+    ("status_code", "method", "body", "expected_method", "expected_body"),
+    [
+        (301, "POST", b"payload", "GET", None),
+        (302, "POST", b"payload", "GET", None),
+        (301, "GET", None, "GET", None),
+        (302, "HEAD", None, "HEAD", None),
+        (301, "PATCH", b"payload", "PATCH", b"payload"),
+    ],
+)
+def test_safe_client_applies_documented_301_302_method_rules(
+    fake_http,
+    status_code,
+    method,
+    body,
+    expected_method,
+    expected_body,
+):
+    fake_http.responses = [
+        FakeHTTPResponse(status=status_code, reason="Redirect", headers=(("Location", "/next"),)),
+        FakeHTTPResponse(status=200, reason="OK"),
+    ]
+    harness = make_client()
+
+    harness.client.request(method, "https://callback.example/start", body=body, follow_redirects=True)
+
+    assert fake_http.instances[1].requests[0][0:3] == (expected_method, "/next", expected_body)
+
+
+def test_safe_client_preserves_headers_on_same_origin_redirect(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "/next"),)),
+        FakeHTTPResponse(status=200, reason="OK"),
+    ]
+    harness = make_client()
+
+    harness.client.request(
+        "GET",
+        "https://callback.example/start",
+        follow_redirects=True,
+        headers={
+            "Authorization": "Bearer token",
+            "Proxy-Authorization": "Proxy secret",
+            "Cookie": "a=b",
+            "X-Test": "value",
+        },
+    )
+
+    assert fake_http.instances[1].requests[0][3]["Authorization"] == "Bearer token"
+    assert fake_http.instances[1].requests[0][3]["Proxy-Authorization"] == "Proxy secret"
+    assert fake_http.instances[1].requests[0][3]["Cookie"] == "a=b"
+    assert fake_http.instances[1].requests[0][3]["X-Test"] == "value"
+
+
+def test_safe_client_rejects_cross_origin_redirects_by_default(fake_http):
+    fake_http.response = FakeHTTPResponse(
+        status=302,
+        reason="Found",
+        headers=(("Location", "https://other.example/next"),),
+    )
+    harness = make_client()
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+
+    assert error.value.code == CROSS_ORIGIN_REDIRECT
+    assert error.value.category == "policy"
+    assert error.value.retryable is False
+    assert len(fake_http.instances) == 1
+
+
+def test_safe_client_can_follow_cross_origin_redirects_when_enabled(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "https://other.example/next"),)),
+        FakeHTTPResponse(status=200, reason="OK"),
+    ]
+    harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
+
+    response = harness.client.request(
+        "GET",
+        "https://callback.example/start",
+        follow_redirects=True,
+        allow_cross_origin_redirects=True,
+    )
+
+    assert response.status_code == 200
+    assert len(fake_http.instances) == 2
+
+
+def test_safe_client_strips_sensitive_headers_on_cross_origin_redirect(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "https://other.example/next"),)),
+        FakeHTTPResponse(status=200, reason="OK"),
+    ]
+    harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
+
+    harness.client.request(
+        "GET",
+        "https://callback.example/start",
+        follow_redirects=True,
+        allow_cross_origin_redirects=True,
+        headers={
+            "Authorization": "Bearer token",
+            "Proxy-Authorization": "Proxy secret",
+            "Cookie": "a=b",
+            "X-Test": "value",
+        },
+    )
+
+    second_headers = fake_http.instances[1].requests[0][3]
+    assert "Authorization" not in second_headers
+    assert "Proxy-Authorization" not in second_headers
+    assert "Cookie" not in second_headers
+    assert second_headers["X-Test"] == "value"
+
+
+def test_safe_client_rebuilds_host_header_for_redirect_target(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "https://other.example:8443/next"),)),
+        FakeHTTPResponse(status=200, reason="OK"),
+    ]
+    harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
+
+    harness.client.request(
+        "GET",
+        "https://callback.example/start",
+        follow_redirects=True,
+        allow_cross_origin_redirects=True,
+    )
+
+    assert fake_http.instances[0].requests[0][3]["Host"] == "callback.example"
+    assert fake_http.instances[1].requests[0][3]["Host"] == "other.example:8443"
+
+
+def test_safe_client_applies_response_size_limits_to_redirect_responses(fake_http):
+    fake_http.response = FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "/next"),), body=b"123456")
+    harness = make_client()
+
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client.request("GET", "https://callback.example/start", follow_redirects=True, max_response_bytes=5)
+
+    assert error.value.code == RESPONSE_TOO_LARGE
+    assert len(fake_http.instances) == 1
+
+
+def test_safe_client_applies_response_size_limits_to_final_redirected_response(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "/next"),), body=b"ok"),
+        FakeHTTPResponse(status=200, reason="OK", body=b"123456"),
+    ]
+    harness = make_client()
+
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client.request("GET", "https://callback.example/start", follow_redirects=True, max_response_bytes=5)
+
+    assert error.value.code == RESPONSE_TOO_LARGE
+    assert len(fake_http.instances) == 2
+
+
+def test_safe_client_returns_non_redirect_responses_unchanged_with_redirects_enabled(fake_http):
+    fake_http.response = FakeHTTPResponse(status=201, reason="Created", headers=(("X-Test", "a"),), body=b"created")
+    harness = make_client()
+
+    response = harness.client.request("POST", "https://callback.example/hook", body=b"payload", follow_redirects=True)
+
+    assert response.status_code == 201
+    assert response.reason == "Created"
+    assert response.headers == (("X-Test", "a"),)
+    assert response.body == b"created"
+
+
 def test_safe_client_ignores_proxy_environment(monkeypatch, fake_http):
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
@@ -899,6 +1298,15 @@ def test_safe_client_connects_to_ip_literals_without_dns(fake_http, url, sockadd
         ({"max_response_bytes": 1.5}, INVALID_MAX_RESPONSE_BYTES),
         ({"max_response_bytes": "5"}, INVALID_MAX_RESPONSE_BYTES),
         ({"max_response_bytes": None}, INVALID_MAX_RESPONSE_BYTES),
+        ({"follow_redirects": 1}, INVALID_FOLLOW_REDIRECTS),
+        ({"follow_redirects": "true"}, INVALID_FOLLOW_REDIRECTS),
+        ({"allow_cross_origin_redirects": 1}, INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS),
+        ({"allow_cross_origin_redirects": "true"}, INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS),
+        ({"max_redirects": -1}, INVALID_MAX_REDIRECTS),
+        ({"max_redirects": True}, INVALID_MAX_REDIRECTS),
+        ({"max_redirects": 1.5}, INVALID_MAX_REDIRECTS),
+        ({"max_redirects": "5"}, INVALID_MAX_REDIRECTS),
+        ({"max_redirects": None}, INVALID_MAX_REDIRECTS),
     ],
 )
 def test_safe_client_rejects_invalid_request_arguments_before_network(fake_http, arguments, code):
