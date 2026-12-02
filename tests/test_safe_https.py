@@ -317,7 +317,7 @@ def test_validate_uses_falsey_injected_resolver(monkeypatch):
 
 
 def test_validate_uses_system_resolver_when_no_resolver_is_injected(monkeypatch):
-    calls = []
+    calls: list[tuple[str] | tuple[str, int]] = []
 
     class RecordingResolver:
         def __init__(self):
