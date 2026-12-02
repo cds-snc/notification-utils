@@ -298,6 +298,24 @@ def test_validate_uses_injected_resolver_without_constructing_system_resolver(mo
     assert resolver.calls == [("example.com", 443)]
 
 
+def test_validate_uses_falsey_injected_resolver(monkeypatch):
+    class FalseyResolver(FakeResolver):
+        def __bool__(self):
+            return False
+
+    resolver = FalseyResolver([("93.184.216.34",)])
+    monkeypatch.setattr(
+        safe_https,
+        "SystemAddressResolver",
+        lambda: pytest.fail("SystemAddressResolver must not be used when resolver is injected"),
+    )
+
+    target = validate("https://example.com/hook", resolver=resolver)
+
+    assert target.hostname == "example.com"
+    assert resolver.calls == [("example.com", 443)]
+
+
 def test_validate_uses_system_resolver_when_no_resolver_is_injected(monkeypatch):
     calls = []
 
@@ -472,6 +490,7 @@ def test_validate_maps_unexpected_resolver_errors_to_dns_resolution_failed():
     assert error.value.code == DNS_RESOLUTION_FAILED
     assert error.value.details == {"exception_type": "RuntimeError"}
     assert "secret" not in repr(error.value.details)
+    assert error.value.__cause__ is None
 
 
 def test_validate_preflight_does_not_replace_request_time_dns_validation(fake_http):
@@ -743,7 +762,33 @@ def test_safe_client_maps_dns_failure_without_leaking_error_text(fake_http):
     assert error.value.details == {"exception_type": "RuntimeError"}
     assert "Bearer" not in str(error.value)
     assert "secret" not in repr(error.value.details)
+    assert error.value.__cause__ is None
     assert harness.connector.calls == []
+
+
+def test_safe_client_uses_falsey_injected_resolver(fake_http, monkeypatch):
+    class FalseyResolver(FakeResolver):
+        def __bool__(self):
+            return False
+
+    resolver = FalseyResolver([("93.184.216.34",)])
+    connector = FakeConnector()
+    tls_context = FakeTLSContext()
+    monkeypatch.setattr(
+        safe_https,
+        "SystemAddressResolver",
+        lambda: pytest.fail("SystemAddressResolver must not be used when resolver is injected"),
+    )
+    client = SafeHTTPSClient(
+        resolver=resolver,
+        connector=connector,
+        ssl_context=cast(ssl.SSLContext, tls_context),
+    )
+
+    client.request("GET", "https://callback.example/hook")
+
+    assert resolver.calls == [("callback.example", 443)]
+    assert [str(call[0].address) for call in connector.calls] == ["93.184.216.34"]
 
 
 def test_safe_client_connects_to_validated_ip_and_preserves_tls_sni_and_host(fake_http):
@@ -1020,7 +1065,23 @@ def test_safe_client_detects_redirect_loops(fake_http):
     assert error.value.code == REDIRECT_LOOP
     assert error.value.category == "transport"
     assert error.value.retryable is False
+    assert error.value.details == {"reason": "redirect_target_revisited"}
     assert len(fake_http.instances) == 2
+
+
+def test_safe_client_redirect_loop_details_do_not_leak_query_tokens(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "/a?token=secret"),)),
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "/start?token=secret"),)),
+    ]
+    harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
+
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client.request("GET", "https://callback.example/start?token=secret", follow_redirects=True, max_redirects=5)
+
+    assert error.value.code == REDIRECT_LOOP
+    assert error.value.details == {"reason": "redirect_target_revisited"}
+    assert "secret" not in repr(error.value.details)
 
 
 @pytest.mark.parametrize("status_code", [307, 308])
@@ -1481,6 +1542,7 @@ def test_parse_https_url_accepts_and_normalizes_valid_urls(url, expected):
         ({"port": True}, INVALID_URL),
         ({"port": 0}, INVALID_PORT),
         ({"port": 65536}, INVALID_PORT),
+        ({"port": 8443, "explicit_port": False}, INVALID_URL),
         ({"explicit_port": 1}, INVALID_URL),
         ({"path": "hook"}, INVALID_URL),
         ({"path": "/a?b"}, INVALID_URL),

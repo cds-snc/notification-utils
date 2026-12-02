@@ -485,7 +485,7 @@ def validate(
     if target.ip_address is not None:
         return target
 
-    active_resolver = resolver or SystemAddressResolver()
+    active_resolver = resolver if resolver is not None else SystemAddressResolver()
     _resolve_and_validate(active_resolver, target.hostname, target.port)
     return target
 
@@ -616,7 +616,7 @@ def _resolve_and_validate(
     except HTTPSSecurityError:
         raise
     except Exception as error:
-        raise _transport_error(DNS_RESOLUTION_FAILED, error) from error
+        raise _transport_error(DNS_RESOLUTION_FAILED, error) from None
     if not addresses:
         raise HTTPSTransportError(DNS_NO_ADDRESSES)
     return validate_resolved_addresses(addresses)
@@ -666,7 +666,7 @@ class SystemAddressResolver:
                 proto=socket.IPPROTO_TCP,
             )
         except (OSError, ValueError) as error:
-            raise _transport_error(DNS_RESOLUTION_FAILED, error) from error
+            raise _transport_error(DNS_RESOLUTION_FAILED, error) from None
 
         addresses: list[ResolvedAddress] = []
         try:
@@ -675,7 +675,7 @@ class SystemAddressResolver:
                 if address is not None:
                     addresses.append(address)
         except (TypeError, ValueError, HTTPSPolicyError) as error:
-            raise _transport_error(DNS_RESOLUTION_FAILED, error) from error
+            raise _transport_error(DNS_RESOLUTION_FAILED, error) from None
 
         if not addresses:
             raise HTTPSTransportError(DNS_NO_ADDRESSES)
@@ -696,7 +696,7 @@ class SocketAddressConnector:
         except OSError as error:
             if connected_socket is not None:
                 connected_socket.close()
-            raise _connection_error(error) from error
+            raise _connection_error(error) from None
 
 
 def _default_ssl_context() -> ssl.SSLContext:
@@ -862,6 +862,8 @@ def _validate_target(target: HTTPSRequestTarget) -> HTTPSRequestTarget:
         raise _policy_error(INVALID_URL)
     if not _is_valid_port(target.port):
         raise _policy_error(INVALID_PORT)
+    if target.port != _DEFAULT_HTTPS_PORT and not target.explicit_port:
+        raise _policy_error(INVALID_URL)
     _validate_url_characters(target.hostname + target.path + target.query)
     _require_ascii(AMBIGUOUS_ENCODING, target.hostname, target.path, target.query)
     if not target.path.startswith("/") or "?" in target.path or "#" in target.path or "#" in target.query:
@@ -897,7 +899,7 @@ class SafeHTTPSClient:
         connector: AddressConnector | None = None,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
-        self.resolver = resolver or SystemAddressResolver()
+        self.resolver = resolver if resolver is not None else SystemAddressResolver()
         self.connector = connector or SocketAddressConnector()
         self.ssl_context = ssl_context or _default_ssl_context()
         _validate_ssl_context(self.ssl_context)
@@ -1016,7 +1018,7 @@ class SafeHTTPSClient:
                 raise HTTPSTransportError(
                     REDIRECT_LOOP,
                     retryable=False,
-                    details={"target": _absolute_url_for_target(next_target)},
+                    details={"reason": "redirect_target_revisited"},
                 )
             visited_redirects.add(next_redirect_key)
 
@@ -1055,10 +1057,10 @@ class SafeHTTPSClient:
             return self.ssl_context.wrap_socket(raw_socket, server_hostname=hostname)
         except ssl.CertificateError as error:
             raw_socket.close()
-            raise _transport_error(TLS_CERTIFICATE_FAILED, error, retryable=False) from error
+            raise _transport_error(TLS_CERTIFICATE_FAILED, error, retryable=False) from None
         except OSError as error:
             raw_socket.close()
-            raise _transport_error(TLS_FAILED, error) from error
+            raise _transport_error(TLS_FAILED, error) from None
 
     def _request_over_socket(self, raw_socket: socket.socket, request: _PreparedRequest) -> HTTPSResponse:
         target = request.target
@@ -1079,11 +1081,11 @@ class SafeHTTPSClient:
             response_headers: tuple[tuple[str, str], ...] = tuple((name, value) for name, value in response.getheaders())
             return HTTPSResponse(response.status, response.reason, response_headers, response_body)
         except (socket.timeout, TimeoutError) as error:
-            raise _transport_error(HTTP_TIMEOUT, error) from error
+            raise _transport_error(HTTP_TIMEOUT, error) from None
         except http.client.HTTPException as error:
-            raise _transport_error(HTTP_PROTOCOL_FAILED, error) from error
+            raise _transport_error(HTTP_PROTOCOL_FAILED, error) from None
         except OSError as error:
-            raise _transport_error(HTTP_IO_FAILED, error) from error
+            raise _transport_error(HTTP_IO_FAILED, error) from None
         finally:
             connection.close()
 
