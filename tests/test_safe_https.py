@@ -791,6 +791,31 @@ def test_safe_client_uses_falsey_injected_resolver(fake_http, monkeypatch):
     assert [str(call[0].address) for call in connector.calls] == ["93.184.216.34"]
 
 
+def test_safe_client_uses_falsey_injected_connector(fake_http, monkeypatch):
+    class FalseyConnector(FakeConnector):
+        def __bool__(self):
+            return False
+
+    connector = FalseyConnector()
+    resolver = FakeResolver([("93.184.216.34",)])
+    tls_context = FakeTLSContext()
+    monkeypatch.setattr(
+        safe_https,
+        "SocketAddressConnector",
+        lambda: pytest.fail("SocketAddressConnector must not be constructed when connector is injected"),
+    )
+    client = SafeHTTPSClient(
+        resolver=resolver,
+        connector=connector,
+        ssl_context=cast(ssl.SSLContext, tls_context),
+    )
+
+    client.request("GET", "https://callback.example/hook")
+
+    assert resolver.calls == [("callback.example", 443)]
+    assert [str(call[0].address) for call in connector.calls] == ["93.184.216.34"]
+
+
 def test_safe_client_connects_to_validated_ip_and_preserves_tls_sni_and_host(fake_http):
     harness = make_client()
     connector = harness.connector
@@ -1108,6 +1133,33 @@ def test_safe_client_converts_303_post_to_get_and_drops_body(fake_http):
     harness.client.request("POST", "https://callback.example/start", body=b"payload", follow_redirects=True)
 
     assert fake_http.instances[1].requests[0][0:3] == ("GET", "/next", None)
+
+
+@pytest.mark.parametrize("status_code", [302, 303])
+def test_safe_client_strips_body_framing_headers_when_redirect_drops_body(fake_http, status_code):
+    fake_http.responses = [
+        FakeHTTPResponse(status=status_code, reason="Redirect", headers=(("Location", "/next"),)),
+        FakeHTTPResponse(status=200, reason="OK"),
+    ]
+    harness = make_client()
+
+    harness.client.request(
+        "POST",
+        "https://callback.example/start",
+        headers={
+            "Content-Length": "7",
+            "Transfer-Encoding": "chunked",
+            "Content-Type": "application/octet-stream",
+        },
+        body=b"payload",
+        follow_redirects=True,
+    )
+
+    redirected_headers = fake_http.instances[1].requests[0][3]
+    assert fake_http.instances[1].requests[0][0:3] == ("GET", "/next", None)
+    assert "Content-Length" not in redirected_headers
+    assert "Transfer-Encoding" not in redirected_headers
+    assert redirected_headers["Content-Type"] == "application/octet-stream"
 
 
 def test_safe_client_preserves_head_for_303(fake_http):

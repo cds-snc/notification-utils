@@ -108,6 +108,7 @@ _DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
 _DEFAULT_MAX_REDIRECTS = 5
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _SENSITIVE_CROSS_ORIGIN_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
+_BODY_FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
 _UNSUPPORTED_FAMILY = "unsupported_family"
 _FAMILY_MISMATCH = "family_mismatch"
 _MALFORMED_RECORD_REASONS = frozenset({_UNSUPPORTED_FAMILY, _FAMILY_MISMATCH, INVALID_PORT})
@@ -795,6 +796,10 @@ def _strip_cross_origin_sensitive_headers(headers: Mapping[str, str]) -> dict[st
     return {name: value for name, value in headers.items() if name.lower() not in _SENSITIVE_CROSS_ORIGIN_HEADERS}
 
 
+def _strip_body_framing_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    return {name: value for name, value in headers.items() if name.lower() not in _BODY_FRAMING_HEADERS}
+
+
 def _origin_for_target(target: HTTPSRequestTarget) -> tuple[str, str, int]:
     return (target.scheme, target.hostname, target.port)
 
@@ -900,7 +905,7 @@ class SafeHTTPSClient:
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self.resolver = resolver if resolver is not None else SystemAddressResolver()
-        self.connector = connector or SocketAddressConnector()
+        self.connector = connector if connector is not None else SocketAddressConnector()
         self.ssl_context = ssl_context or _default_ssl_context()
         _validate_ssl_context(self.ssl_context)
 
@@ -1022,7 +1027,10 @@ class SafeHTTPSClient:
                 )
             visited_redirects.add(next_redirect_key)
 
-            current_method, current_body = _redirect_method_and_body(response.status_code, current_method, current_body)
+            next_method, next_body = _redirect_method_and_body(response.status_code, current_method, current_body)
+            if current_body is not None and next_body is None:
+                current_headers = _strip_body_framing_headers(current_headers)
+            current_method, current_body = next_method, next_body
             current_target = next_target
             redirects_followed += 1
 
