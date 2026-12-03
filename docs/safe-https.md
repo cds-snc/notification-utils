@@ -34,6 +34,7 @@ The main entry points are:
 - `validate(url, resolver=None) -> HTTPSRequestTarget`: point-in-time URL/DNS/address-policy preflight validation without opening a socket or sending an HTTP request.
 - `validate_address(address)` and `validate_resolved_addresses(addresses)`: pure address policy checks.
 - `SafeHTTPSClient.request(method, target, headers, body, timeout, max_response_bytes, follow_redirects, max_redirects, allow_cross_origin_redirects) -> HTTPSResponse`: one safe HTTPS exchange with optional bounded redirects.
+- `SafeHTTPSClient.close()`: close the client's idle keep-alive connections; the client also supports context-manager cleanup.
 - `HTTPSResponse`: status code, reason, response headers, and fully read, size-bounded response body.
 - `AddressResolver` and `AddressConnector`: injectable resolver and numeric-socket seams for tests.
 - `SystemAddressResolver` and `SocketAddressConnector`: default production implementations.
@@ -78,7 +79,7 @@ TLS uses certificate verification and hostname checking with the existing `certi
 
 Redirects are disabled by default. A 3xx response is returned to the caller unless `follow_redirects=True`.
 
-When enabled, redirects are followed only for `301`, `302`, `303`, `307`, and `308`. The redirect limit is bounded by `max_redirects` (default `5`). Relative and absolute `Location` values are supported. Each redirect hop repeats the same protection pipeline: parse target, resolve DNS immediately before connecting, validate every resolver answer, connect by numeric address, and re-run TLS hostname/certificate validation.
+When enabled, redirects are followed only for `301`, `302`, `303`, `307`, and `308`. The redirect limit is bounded by `max_redirects` (default `5`). Relative and absolute `Location` values are supported. Each redirect hop repeats the same protection pipeline: parse the target, resolve DNS immediately before connection selection, and validate every resolver answer. A matching same-origin idle connection may be reused; otherwise the client connects by numeric address and runs TLS hostname/certificate validation.
 
 Cross-origin redirects are blocked unless `allow_cross_origin_redirects=True`. If cross-origin redirects are allowed, `Authorization`, `Proxy-Authorization`, and `Cookie` headers are stripped before the cross-origin hop, and `Host` is always rebuilt from the validated redirect target.
 
@@ -86,7 +87,23 @@ Allowing redirects to arbitrary destinations can still expose application data. 
 
 Response bodies are bounded so that an untrusted endpoint cannot exhaust the memory of the calling process. `max_response_bytes` defaults to 1 MiB (1,048,576 bytes) and must be a positive integer; there is no unbounded mode, and callers that expect larger responses pass a larger limit. A response whose declared `Content-Length` exceeds the limit is rejected without reading its body. Otherwise at most `max_response_bytes + 1` bytes are read, which also bounds chunked responses. An oversized response raises `response_too_large` rather than returning a truncated body.
 
-The transport creates a fresh connection for each request and does not log request URLs, headers, bearer tokens, or bodies. Structured errors contain only safe details such as an error code, exception type, address-policy reason, DNS answer counts, or the configured response size limit.
+Each `SafeHTTPSClient` owns a bounded pool of idle keep-alive connections. Before
+every request, the transport still performs fresh hostname resolution and
+validates every answer. An idle connection is reused only when its origin and
+validated numeric endpoint match the current answer set; changed or unsafe
+answers cannot inherit an older connection. Connections are discarded after
+protocol, timeout, I/O, TLS, or response-size failures, and idle connections
+are expired automatically. Call `client.close()` when the client is no longer
+needed, or use it as a context manager, to close all remaining idle sockets
+deterministically.
+
+The client retains one verified TLS context, allowing normal TLS session
+resumption for new sockets where the runtime and peer support it. Reused
+keep-alive connections avoid both a new TCP connect and a new TLS handshake;
+cross-origin redirects never share connections. The transport does not log
+request URLs, headers, bearer tokens, or bodies. Structured errors contain only
+safe details such as an error code, exception type, address-policy reason, DNS
+answer counts, or the configured response size limit.
 
 ## Errors
 

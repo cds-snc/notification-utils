@@ -12,11 +12,12 @@ inspecting numeric socket addresses independently of a request.
 
 For a complete HTTPS exchange, construct :class:`SafeHTTPSClient` and call
 ``request`` with either the original URL or an :class:`HTTPSRequestTarget`.
-The client resolves hostnames immediately before connecting, validates every
-resolved address, connects directly to the validated numeric address, verifies
-TLS, and returns an :class:`HTTPSResponse`. Request-time DNS and address
-validation always run immediately before connecting, even when a caller has
-already used ``validate``. The default
+The client resolves hostnames immediately before each request, validates every
+resolved address, and either reuses an idle connection bound to one of those
+addresses or connects directly to a validated numeric address before verifying
+TLS. It returns an :class:`HTTPSResponse`. Request-time DNS and address
+validation always run immediately before connection selection, even when a
+caller has already used ``validate``. The default
 :class:`SystemAddressResolver` and :class:`SocketAddressConnector` can be
 replaced with implementations of :class:`AddressResolver` and
 :class:`AddressConnector` for tests.
@@ -46,6 +47,7 @@ import math
 import re
 import socket
 import ssl
+import time
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Iterable, Mapping, Protocol, TypeAlias
@@ -106,6 +108,8 @@ _MAX_HOSTNAME_LENGTH = 253
 _DEFAULT_TIMEOUT_SECONDS = 10.0
 _DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
 _DEFAULT_MAX_REDIRECTS = 5
+_MAX_IDLE_CONNECTIONS = 8
+_IDLE_CONNECTION_TIMEOUT_SECONDS = 30.0
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _SENSITIVE_CROSS_ORIGIN_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
 _BODY_FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
@@ -466,9 +470,8 @@ def validate(
     The URL is parsed and normalized first. Hostname targets are resolved and
     every answer is checked against the outbound address policy. IP literals
     are already checked by URL parsing and do not trigger DNS resolution.
-    This function is a point-in-time preflight check; request execution still
-    performs fresh DNS resolution and address validation immediately before
-    connecting.
+    This function is a point-in-time preflight check;     request execution still performs fresh DNS resolution and address
+    validation immediately before selecting or opening a connection.
 
     Args:
         url: An absolute HTTPS URL.
@@ -895,8 +898,18 @@ class _PreparedRequest:
     max_response_bytes: int
 
 
+@dataclass(slots=True)
+class _PooledConnection:
+    """An idle HTTP connection bound to one validated endpoint and origin."""
+
+    origin: tuple[str, str, int]
+    address: ResolvedAddress
+    connection: http.client.HTTPConnection
+    last_used: float
+
+
 class SafeHTTPSClient:
-    """Send one HTTPS request to a DNS-pinned, globally routable target."""
+    """Send HTTPS requests to DNS-pinned, globally routable targets."""
 
     def __init__(
         self,
@@ -908,6 +921,7 @@ class SafeHTTPSClient:
         self.connector = connector if connector is not None else SocketAddressConnector()
         self.ssl_context = ssl_context or _default_ssl_context()
         _validate_ssl_context(self.ssl_context)
+        self._idle_connections: dict[tuple[str, str, int], list[_PooledConnection]] = {}
 
     def request(
         self,
@@ -940,9 +954,10 @@ class SafeHTTPSClient:
         - ``301`` and ``302`` convert ``POST`` to ``GET`` with no body,
           preserve ``GET`` and ``HEAD``, and otherwise preserve method/body.
 
-        Every followed hop performs fresh parsing, DNS resolution, address
-        validation, direct numeric connection, and TLS hostname/certificate
-        verification. Cross-origin redirects are blocked unless
+        Every followed hop performs fresh parsing, DNS resolution, and address
+        validation. A matching idle connection may be reused for a same-origin
+        hop; otherwise the client opens a direct numeric connection and
+        performs TLS hostname/certificate verification. Cross-origin redirects are blocked unless
         ``allow_cross_origin_redirects=True``. When a cross-origin redirect is
         allowed, ``Authorization``, ``Proxy-Authorization``, and ``Cookie``
         headers are stripped before the redirected request.
@@ -1034,16 +1049,41 @@ class SafeHTTPSClient:
             current_target = next_target
             redirects_followed += 1
 
+    def close(self) -> None:
+        """Close all idle connections owned by this client."""
+
+        idle_connections = tuple(connection for connections in self._idle_connections.values() for connection in connections)
+        self._idle_connections.clear()
+        for pooled_connection in idle_connections:
+            pooled_connection.connection.close()
+
+    def __enter__(self) -> SafeHTTPSClient:
+        return self
+
+    def __exit__(self, _exc_type: object, _exc_value: object, _traceback: object) -> None:
+        self.close()
+
     def _request_once(self, request: _PreparedRequest) -> HTTPSResponse:
         addresses = self._resolve(request.target)
-        raw_socket = self._connect(addresses, request.timeout)
-        return self._request_over_socket(raw_socket, request)
+        pooled_connection = self._acquire_connection(request.target, addresses, request.timeout)
+        if pooled_connection is None:
+            address, raw_socket = self._connect(addresses, request.timeout)
+            tls_socket = self._wrap_tls(raw_socket, request.target.hostname)
+            connection = http.client.HTTPConnection(request.target.hostname, request.target.port, timeout=request.timeout)
+            connection.sock = tls_socket
+            pooled_connection = _PooledConnection(
+                origin=_origin_for_target(request.target),
+                address=address,
+                connection=connection,
+                last_used=time.monotonic(),
+            )
+        return self._request_over_connection(pooled_connection, request)
 
-    def _connect(self, addresses: Iterable[ResolvedAddress], timeout: float) -> socket.socket:
+    def _connect(self, addresses: Iterable[ResolvedAddress], timeout: float) -> tuple[ResolvedAddress, socket.socket]:
         last_connection_error: HTTPSTransportError | None = None
         for address in addresses:
             try:
-                return self.connector.connect(address, timeout)
+                return address, self.connector.connect(address, timeout)
             except HTTPSTransportError as error:
                 if error.code not in {CONNECTION_FAILED, CONNECTION_TIMEOUT}:
                     raise
@@ -1054,6 +1094,71 @@ class SafeHTTPSClient:
         if last_connection_error is not None:
             raise last_connection_error
         raise HTTPSTransportError(CONNECTION_FAILED)
+
+    def _acquire_connection(
+        self,
+        target: HTTPSRequestTarget,
+        addresses: tuple[ResolvedAddress, ...],
+        timeout: float,
+    ) -> _PooledConnection | None:
+        self._expire_idle_connections()
+        origin = _origin_for_target(target)
+        pooled_connections = self._idle_connections.get(origin)
+        if not pooled_connections:
+            return None
+
+        validated_addresses = set(addresses)
+        while pooled_connections:
+            pooled_connection = pooled_connections.pop()
+            if pooled_connection.address not in validated_addresses or pooled_connection.connection.sock is None:
+                pooled_connection.connection.close()
+                continue
+            pooled_connection.last_used = time.monotonic()
+            pooled_connection.connection.timeout = timeout
+            if isinstance(pooled_connection.connection.sock, socket.socket):
+                pooled_connection.connection.sock.settimeout(timeout)
+            if not pooled_connections:
+                self._idle_connections.pop(origin, None)
+            return pooled_connection
+
+        self._idle_connections.pop(origin, None)
+        return None
+
+    def _release_connection(self, pooled_connection: _PooledConnection) -> None:
+        if pooled_connection.connection.sock is None:
+            pooled_connection.connection.close()
+            return
+
+        pooled_connection.last_used = time.monotonic()
+        self._idle_connections.setdefault(pooled_connection.origin, []).append(pooled_connection)
+        self._evict_excess_connections()
+
+    def _expire_idle_connections(self) -> None:
+        cutoff = time.monotonic() - _IDLE_CONNECTION_TIMEOUT_SECONDS
+        for origin, pooled_connections in tuple(self._idle_connections.items()):
+            retained_connections: list[_PooledConnection] = []
+            for pooled_connection in pooled_connections:
+                if pooled_connection.last_used <= cutoff or pooled_connection.connection.sock is None:
+                    pooled_connection.connection.close()
+                else:
+                    retained_connections.append(pooled_connection)
+            if retained_connections:
+                self._idle_connections[origin] = retained_connections
+            else:
+                self._idle_connections.pop(origin, None)
+
+    def _evict_excess_connections(self) -> None:
+        idle_connections = [connection for connections in self._idle_connections.values() for connection in connections]
+        excess_count = len(idle_connections) - _MAX_IDLE_CONNECTIONS
+        if excess_count <= 0:
+            return
+
+        for pooled_connection in sorted(idle_connections, key=lambda connection: connection.last_used)[:excess_count]:
+            connections = self._idle_connections[pooled_connection.origin]
+            connections.remove(pooled_connection)
+            if not connections:
+                self._idle_connections.pop(pooled_connection.origin)
+            pooled_connection.connection.close()
 
     def _resolve(self, target: HTTPSRequestTarget) -> tuple[ResolvedAddress, ...]:
         if target.ip_address is not None:
@@ -1070,12 +1175,10 @@ class SafeHTTPSClient:
             raw_socket.close()
             raise _transport_error(TLS_FAILED, error) from None
 
-    def _request_over_socket(self, raw_socket: socket.socket, request: _PreparedRequest) -> HTTPSResponse:
+    def _request_over_connection(self, pooled_connection: _PooledConnection, request: _PreparedRequest) -> HTTPSResponse:
         target = request.target
-        tls_socket = self._wrap_tls(raw_socket, target.hostname)
-
-        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=request.timeout)
-        connection.sock = tls_socket
+        connection = pooled_connection.connection
+        reusable = False
         try:
             connection.request(
                 request.method,
@@ -1087,6 +1190,7 @@ class SafeHTTPSClient:
             response = connection.getresponse()
             response_body = _read_limited_body(response, request.max_response_bytes)
             response_headers: tuple[tuple[str, str], ...] = tuple((name, value) for name, value in response.getheaders())
+            reusable = not getattr(response, "will_close", True) and connection.sock is not None
             return HTTPSResponse(response.status, response.reason, response_headers, response_body)
         except (socket.timeout, TimeoutError) as error:
             raise _transport_error(HTTP_TIMEOUT, error) from None
@@ -1095,7 +1199,10 @@ class SafeHTTPSClient:
         except OSError as error:
             raise _transport_error(HTTP_IO_FAILED, error) from None
         finally:
-            connection.close()
+            if reusable:
+                self._release_connection(pooled_connection)
+            else:
+                connection.close()
 
 
 __all__ = [

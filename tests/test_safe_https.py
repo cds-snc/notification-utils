@@ -134,12 +134,13 @@ class FakeTLSContext:
 
 
 class FakeHTTPResponse:
-    def __init__(self, status=200, reason="OK", headers=(), body=b"", length=None):
+    def __init__(self, status=200, reason="OK", headers=(), body=b"", length=None, will_close=True):
         self.status = status
         self.reason = reason
         self.headers = tuple(headers)
         self.body = body
         self.length = length
+        self.will_close = will_close
         self.read_sizes = []
 
     def read(self, amt=None):
@@ -179,6 +180,8 @@ class FakeHTTPConnection:
 
     def close(self):
         self.closed = True
+        if self.sock is not None:
+            self.sock.close()
 
 
 @pytest.fixture
@@ -852,6 +855,106 @@ def test_safe_client_connects_to_validated_ip_and_preserves_tls_sni_and_host(fak
             False,
         )
     ]
+
+
+def test_safe_client_reuses_a_keep_alive_connection(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(will_close=False, body=b"first"),
+        FakeHTTPResponse(will_close=False, body=b"second"),
+    ]
+    harness = make_client()
+
+    first_response = harness.client.request("GET", "https://callback.example/first")
+    second_response = harness.client.request("GET", "https://callback.example/second")
+
+    assert first_response.body == b"first"
+    assert second_response.body == b"second"
+    assert len(harness.connector.sockets) == 1
+    assert len(fake_http.instances) == 1
+    assert [request[1] for request in fake_http.instances[0].requests] == ["/first", "/second"]
+    assert len(harness.tls_context.calls) == 1
+
+    harness.client.close()
+
+    assert harness.connector.sockets[0].closed is True
+
+
+def test_safe_client_discards_pooled_connection_when_endpoint_changes(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(will_close=False),
+        FakeHTTPResponse(will_close=False),
+    ]
+    harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
+
+    harness.client.request("GET", "https://callback.example/first")
+    harness.client.request("GET", "https://callback.example/second")
+
+    assert len(harness.connector.sockets) == 2
+    assert harness.connector.sockets[0].closed is True
+    assert harness.connector.sockets[1].closed is False
+
+    harness.client.close()
+
+
+def test_safe_client_discards_pooled_connection_after_http_failure(fake_http):
+    fake_http.responses = [FakeHTTPResponse(will_close=False)]
+    harness = make_client()
+
+    harness.client.request("GET", "https://callback.example/first")
+    fake_http.request_error = OSError("connection reset")
+
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client.request("GET", "https://callback.example/second")
+
+    assert error.value.code == HTTP_IO_FAILED
+    assert harness.connector.sockets[0].closed is True
+    assert fake_http.instances[0].closed is True
+
+
+def test_safe_client_evicts_oldest_idle_connection_when_pool_is_full(fake_http, monkeypatch):
+    fake_http.responses = [
+        FakeHTTPResponse(will_close=False),
+        FakeHTTPResponse(will_close=False),
+    ]
+    monkeypatch.setattr(safe_https, "_MAX_IDLE_CONNECTIONS", 1)
+    harness = make_client()
+
+    harness.client.request("GET", "https://callback.example/first")
+    harness.client.request("GET", "https://other.example/second")
+
+    assert len(harness.connector.sockets) == 2
+    assert harness.connector.sockets[0].closed is True
+    assert harness.connector.sockets[1].closed is False
+
+    harness.client.close()
+
+
+def test_safe_client_expires_idle_connections_before_reuse(fake_http, monkeypatch):
+    fake_http.responses = [
+        FakeHTTPResponse(will_close=False),
+        FakeHTTPResponse(will_close=False),
+    ]
+    monkeypatch.setattr(safe_https, "_IDLE_CONNECTION_TIMEOUT_SECONDS", 0.0)
+    harness = make_client()
+
+    harness.client.request("GET", "https://callback.example/first")
+    harness.client.request("GET", "https://callback.example/second")
+
+    assert len(harness.connector.sockets) == 2
+    assert harness.connector.sockets[0].closed is True
+    assert harness.connector.sockets[1].closed is False
+
+    harness.client.close()
+
+
+def test_safe_client_context_manager_closes_idle_connections(fake_http):
+    fake_http.response = FakeHTTPResponse(will_close=False)
+    harness = make_client()
+
+    with harness.client:
+        harness.client.request("GET", "https://callback.example/hook")
+
+    assert harness.connector.sockets[0].closed is True
 
 
 def test_safe_client_returns_redirect_without_following_it(fake_http):
@@ -1795,6 +1898,23 @@ def test_safe_client_serializes_accepted_headers_unchanged_on_the_wire(name, val
 
     assert response.status_code == 200
     assert f"\r\n{name}: {value}\r\n".encode("ascii") in connector.sockets[0].sent
+    client.close()
+    assert connector.sockets[0].closed is True
+
+
+def test_safe_client_reuses_real_http_connection_for_keep_alive_response():
+    client, connector = make_wire_client()
+
+    first_response = client.request("GET", "https://callback.example/first")
+    second_response = client.request("GET", "https://callback.example/second")
+
+    assert first_response.status_code == 200
+    assert second_response.status_code == 200
+    assert len(connector.sockets) == 1
+    assert connector.sockets[0].sent.count(b"GET") == 2
+
+    client.close()
+
     assert connector.sockets[0].closed is True
 
 
