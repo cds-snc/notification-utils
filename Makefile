@@ -83,6 +83,11 @@ update-rates: ## Regenerate `notifications_utils/international_billing_rates.yml
 refresh-dlr-snapshot: ## Rebuild `scripts/sms_pricing/dlr_snapshot.yml` from current output YAML
 	python3 -c 'from scripts.sms_pricing.international_billing_rates_updater import DEFAULT_DLR_SNAPSHOT_PATH, DEFAULT_OUTPUT_PATH, build_dlr_snapshot, write_yaml_file; write_yaml_file(build_dlr_snapshot(DEFAULT_OUTPUT_PATH), DEFAULT_DLR_SNAPSHOT_PATH)'
 
+.PHONY: bump-version
+bump-version: ## Bump the release version in `pyproject.toml` and the waffles requirements. Defaults to a patch bump (54.2.1 -> 54.2.2); override with `BUMP=minor|major` or `VERSION=x.y.z`.
+	poetry version $(or $(VERSION),$(or $(BUMP),patch))
+	sed -i.bak -E 's#(notifier-utils\.git@)[^\#]+#\1'"$$(poetry version -s)"'#' .github/actions/waffles/requirements.txt && rm .github/actions/waffles/requirements.txt.bak
+
 .PHONY: email-samples
 email-samples: ## Render sample emails, serve the gallery at http://localhost:8765 and open it in a browser
 	poetry run python -m scripts.email_samples.generate --serve
