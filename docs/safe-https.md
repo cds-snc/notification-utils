@@ -1,0 +1,110 @@
+# Safe HTTPS
+
+The safe HTTPS API in `notifications-utils` is framework-neutral and is intended for caller-controlled outbound HTTPS requests, including user-configured callbacks. The released API is available in version `54.3.0`.
+
+## Public API
+
+Import the shared policy and transport directly from `notifications_utils.safe_https`:
+
+```python
+from notifications_utils.safe_https import SafeHTTPSClient, parse_https_url, validate
+
+target = parse_https_url(endpoint_url)
+preflight = validate(endpoint_url)
+response = SafeHTTPSClient().request(
+    "POST",
+    target,
+    headers={"Content-Type": "application/json"},
+    body=payload,
+    timeout=10.0,
+)
+
+# Redirects are opt-in and bounded.
+redirected = SafeHTTPSClient().request(
+    "GET",
+    "https://third-party.example/start",
+    follow_redirects=True,
+    max_redirects=5,
+)
+```
+
+The main entry points are:
+
+- `parse_https_url(url) -> HTTPSRequestTarget`: pure HTTPS parsing and target normalization.
+- `validate(url, resolver=None) -> HTTPSRequestTarget`: point-in-time URL/DNS/address-policy preflight validation without opening a socket or sending an HTTP request.
+- `validate_address(address)` and `validate_resolved_addresses(addresses)`: pure address policy checks.
+- `SafeHTTPSClient.request(method, target, headers, body, timeout, max_response_bytes, follow_redirects, max_redirects, allow_cross_origin_redirects) -> HTTPSResponse`: one safe HTTPS exchange with optional bounded redirects.
+- `HTTPSResponse`: status code, reason, response headers, and fully read, size-bounded response body.
+- `AddressResolver` and `AddressConnector`: injectable resolver and numeric-socket seams for tests.
+- `SystemAddressResolver` and `SocketAddressConnector`: default production implementations.
+- `HTTPSPolicyError` and `HTTPSTransportError`: structured failure types.
+
+Preflight validation example:
+
+```python
+from notifications_utils.safe_https import validate
+
+target = validate("https://callback.example/hook")
+```
+
+The package does not depend on Flask, WTForms, Flask-Babel, request globals, application models, payload schemas, retry counts, or suspension policy.
+
+## Policy
+
+URLs that need safety, including callback destinations, must use HTTPS and have strict ASCII DNS labels or IPv4/IPv6 literals. The parser rejects unsupported schemes, userinfo, fragments, malformed ports, controls, backslashes, malformed percent encoding, encoded authority text, zone-scoped IPv6, invalid hosts, and non-ASCII hostnames. Unicode/IDNA hostnames are intentionally outside this API.
+
+For hostnames, the transport performs a fresh uncached A/AAAA resolution immediately before each request. Every answer must be globally routable. Private, loopback, link-local, deprecated site-local (`fec0::/10`), metadata, reserved, multicast, unspecified, documentation, shared, and other non-global addresses are rejected. IPv4-mapped IPv6 answers are rejected. A mixture of safe and unsafe answers is rejected as `mixed_dns_answers`; the safe subset is never selected.
+
+Numeric literals receive the same address policy and do not trigger a second hostname lookup.
+
+`validate(url)` performs a point-in-time preflight check. It parses and
+normalizes the URL, resolves hostname targets, and validates every returned
+address without opening a TCP connection, performing TLS, making an HTTP
+request, or following redirects. A later `SafeHTTPSClient.request` call still
+performs a fresh DNS resolution and address validation immediately before
+connecting, because DNS results can change between validation and use.
+
+Request headers are validated before any network activity. Names and values must be strings, names must be unique ignoring case, and a caller-supplied `Host` header is rejected because the transport sets it from the validated target. Header names must be HTTP tokens (letters, digits, and ``!#$%&'*+-.^_`|~``), so names containing spaces, colons, control characters, or non-ASCII characters are rejected. Values must be ASCII and must not contain control characters other than horizontal tab. Violations are reported as `invalid_header`.
+
+## Transport Guarantees
+
+The transport connects directly to the validated numeric address. It does not use proxy environment variables, `requests`, `urllib3`, ordinary hostname connection helpers, or a fallback path that performs a second DNS lookup.
+
+TLS uses certificate verification and hostname checking with the existing `certifi` trust bundle, with TLS 1.2 or newer required. The normalized request hostname is retained as:
+
+- `server_hostname` for TLS SNI and certificate validation.
+- The HTTP `Host` header.
+- The logical hostname passed to the HTTP exchange.
+
+Redirects are disabled by default. A 3xx response is returned to the caller unless `follow_redirects=True`.
+
+When enabled, redirects are followed only for `301`, `302`, `303`, `307`, and `308`. The redirect limit is bounded by `max_redirects` (default `5`). Relative and absolute `Location` values are supported. Each redirect hop repeats the same protection pipeline: parse target, resolve DNS immediately before connecting, validate every resolver answer, connect by numeric address, and re-run TLS hostname/certificate validation.
+
+Cross-origin redirects are blocked unless `allow_cross_origin_redirects=True`. If cross-origin redirects are allowed, `Authorization`, `Proxy-Authorization`, and `Cookie` headers are stripped before the cross-origin hop, and `Host` is always rebuilt from the validated redirect target.
+
+Allowing redirects to arbitrary destinations can still expose application data. Only opt in when the redirect chain and remote trust boundary are acceptable for your integration.
+
+Response bodies are bounded so that an untrusted endpoint cannot exhaust the memory of the calling process. `max_response_bytes` defaults to 1 MiB (1,048,576 bytes) and must be a positive integer; there is no unbounded mode, and callers that expect larger responses pass a larger limit. A response whose declared `Content-Length` exceeds the limit is rejected without reading its body. Otherwise at most `max_response_bytes + 1` bytes are read, which also bounds chunked responses. An oversized response raises `response_too_large` rather than returning a truncated body.
+
+The transport creates a fresh connection for each request and does not log request URLs, headers, bearer tokens, or bodies. Structured errors contain only safe details such as an error code, exception type, address-policy reason, DNS answer counts, or the configured response size limit.
+
+## Errors
+
+Every `HTTPSSecurityError` exposes:
+
+- `code`: stable machine-readable identifier.
+- `category`: `policy` or `transport`.
+- `retryable`: whether a caller may treat the failure as transient.
+- `details`: an immutable mapping of safe structured fields.
+
+`HTTPSPolicyError` failures are permanent and have `retryable == False`. Policy identifiers are:
+
+`invalid_url`, `unsupported_scheme`, `userinfo_not_allowed`, `fragment_not_allowed`, `ambiguous_encoding`, `invalid_host`, `non_ascii_hostname`, `invalid_port`, `invalid_resolved_address`, `no_addresses`, `unsafe_address`, `metadata_address`, `ipv4_mapped_ipv6`, `mixed_dns_answers`, `invalid_method`, `invalid_header`, `host_header_not_allowed`, `invalid_body`, `invalid_timeout`, `invalid_max_response_bytes`, `invalid_follow_redirects`, `invalid_max_redirects`, `invalid_allow_cross_origin_redirects`, `cross_origin_redirect`, and `insecure_tls_context`.
+
+`HTTPSTransportError` identifiers are `dns_resolution_failed`, `dns_no_addresses`, `connection_failed`, `connection_timeout`, `tls_certificate_failed`, `tls_failed`, `http_io_failed`, `http_timeout`, `http_protocol_failed`, `response_too_large`, `redirect_limit_exceeded`, `redirect_loop`, and `redirect_location_invalid`. DNS, connection, timeout, I/O, and handshake failures are retryable by default. Certificate verification failures, oversized responses, and redirect-loop/limit failures are transport failures but are marked non-retryable. A response status code, including a 3xx or 5xx status, is not itself a transport exception.
+
+## Testing Consumers
+
+Tests should inject a resolver implementing `resolve(hostname, port)` and a connector implementing `connect(address, timeout)`. The connector receives a `ResolvedAddress` whose `sockaddr` is the exact numeric endpoint that passed policy. A test TLS context may record `server_hostname`; production contexts must retain certificate verification and hostname checking.
+
+Consumers must use this transport rather than ordinary HTTP clients for caller-controlled HTTPS requests. If redirects are required, enable this module's policy-controlled redirect handling explicitly; do not use a generic client that follows redirects without repeating URL, DNS, address, and TLS validation.
