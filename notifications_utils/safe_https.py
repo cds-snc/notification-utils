@@ -12,14 +12,14 @@ inspecting numeric socket addresses independently of a request.
 
 For a complete HTTPS exchange, construct :class:`SafeHTTPSClient` and call
 ``request`` with either the original URL or an :class:`HTTPSRequestTarget`.
-The client resolves hostnames immediately before each request, validates every
-resolved address, and either reuses an idle connection bound to one of those
-addresses or connects directly to a validated numeric address before verifying
-TLS. It returns an :class:`HTTPSResponse`. Request-time DNS and address
-validation always run immediately before connection selection, even when a
-caller has already used ``validate``. The default
-:class:`SystemAddressResolver` and :class:`SocketAddressConnector` can be
-replaced with implementations of :class:`AddressResolver` and
+The client resolves hostnames before opening a connection, validates every
+resolved address, and either reuses an idle connection pinned to its original
+validated address or connects directly to a validated numeric address before
+verifying TLS. By default, pooled connections are reused without a fresh DNS
+lookup; set ``revalidate_dns_on_reuse=True`` when each request must revalidate
+the current resolver answers. It returns an :class:`HTTPSResponse`. The
+default :class:`SystemAddressResolver` and :class:`SocketAddressConnector` can
+be replaced with implementations of :class:`AddressResolver` and
 :class:`AddressConnector` for tests.
 
 Redirects are disabled by default and 3xx responses are returned unchanged.
@@ -92,7 +92,13 @@ INVALID_MAX_RESPONSE_BYTES = "invalid_max_response_bytes"
 INVALID_FOLLOW_REDIRECTS = "invalid_follow_redirects"
 INVALID_MAX_REDIRECTS = "invalid_max_redirects"
 INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS = "invalid_allow_cross_origin_redirects"
+INVALID_REVALIDATE_DNS_ON_REUSE = "invalid_revalidate_dns_on_reuse"
+INVALID_MAX_CONNECTION_ATTEMPTS = "invalid_max_connection_attempts"
+URL_TOO_LONG = "url_too_long"
+INVALID_ALLOWED_HOSTS = "invalid_allowed_hosts"
+HOST_NOT_ALLOWED = "host_not_allowed"
 INSECURE_TLS_CONTEXT = "insecure_tls_context"
+PEER_ADDRESS_MISMATCH = "peer_address_mismatch"
 REDIRECT_LIMIT_EXCEEDED = "redirect_limit_exceeded"
 REDIRECT_LOOP = "redirect_loop"
 REDIRECT_LOCATION_INVALID = "redirect_location_invalid"
@@ -105,9 +111,11 @@ _DEFAULT_HTTPS_PORT = 443
 _MIN_PORT = 1
 _MAX_PORT = 65535
 _MAX_HOSTNAME_LENGTH = 253
+_MAX_URL_LENGTH = 8192
 _DEFAULT_TIMEOUT_SECONDS = 10.0
 _DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
 _DEFAULT_MAX_REDIRECTS = 5
+_DEFAULT_MAX_CONNECTION_ATTEMPTS = 4
 _MAX_IDLE_CONNECTIONS = 8
 _IDLE_CONNECTION_TIMEOUT_SECONDS = 30.0
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
@@ -121,6 +129,7 @@ _METADATA_NETWORKS: tuple[_IPNetwork, ...] = (
     ipaddress.ip_network("168.63.129.16/32"),
     ipaddress.ip_network("169.254.169.254/32"),
     ipaddress.ip_network("169.254.170.2/32"),
+    ipaddress.ip_network("192.0.0.192/32"),
     ipaddress.ip_network("fd00:ec2::254/128"),
 )
 _SPECIAL_USE_NETWORKS: tuple[_IPNetwork, ...] = (
@@ -133,6 +142,7 @@ _SPECIAL_USE_NETWORKS: tuple[_IPNetwork, ...] = (
     ipaddress.ip_network("192.0.0.0/24"),
     ipaddress.ip_network("192.0.2.0/24"),
     ipaddress.ip_network("192.88.99.0/24"),
+    ipaddress.ip_network("192.88.99.2/32"),
     ipaddress.ip_network("192.168.0.0/16"),
     ipaddress.ip_network("198.18.0.0/15"),
     ipaddress.ip_network("198.51.100.0/24"),
@@ -150,6 +160,9 @@ _SPECIAL_USE_NETWORKS: tuple[_IPNetwork, ...] = (
     ipaddress.ip_network("2001:20::/28"),
     ipaddress.ip_network("2001:db8::/32"),
     ipaddress.ip_network("3fff::/20"),
+    ipaddress.ip_network("5f00::/16"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+    ipaddress.ip_network("100:0:0:1::/64"),
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
     ipaddress.ip_network("fec0::/10"),
@@ -392,6 +405,33 @@ def _validate_url_characters(url: str) -> None:
         raise _policy_error(AMBIGUOUS_ENCODING)
 
 
+def _validate_url_length(length: int) -> None:
+    if length > _MAX_URL_LENGTH:
+        raise _policy_error(URL_TOO_LONG, max_url_length=_MAX_URL_LENGTH, url_length=length)
+
+
+def _normalize_allowed_hosts(allowed_hosts: Iterable[str] | None) -> frozenset[str]:
+    if allowed_hosts is None:
+        return frozenset()
+    if isinstance(allowed_hosts, str):
+        raise _policy_error(INVALID_ALLOWED_HOSTS)
+    try:
+        hosts = tuple(allowed_hosts)
+    except TypeError:
+        raise _policy_error(INVALID_ALLOWED_HOSTS) from None
+
+    normalized_hosts: set[str] = set()
+    for host in hosts:
+        if not isinstance(host, str) or not host:
+            raise _policy_error(INVALID_ALLOWED_HOSTS)
+        try:
+            parsed_address = _validate_hostname(host, bracketed=":" in host)
+        except HTTPSPolicyError:
+            raise _policy_error(INVALID_ALLOWED_HOSTS) from None
+        normalized_hosts.add(str(parsed_address) if parsed_address is not None else host.lower())
+    return frozenset(normalized_hosts)
+
+
 def parse_https_url(url: str) -> HTTPSRequestTarget:
     """Parse and normalize an HTTPS URL without performing DNS resolution.
 
@@ -413,6 +453,7 @@ def parse_https_url(url: str) -> HTTPSRequestTarget:
 
     if not isinstance(url, str) or not url:
         raise _policy_error(INVALID_URL)
+    _validate_url_length(len(url))
     _validate_url_characters(url)
 
     try:
@@ -464,6 +505,7 @@ def validate(
     url: str,
     *,
     resolver: AddressResolver | None = None,
+    allowed_hosts: Iterable[str] | None = None,
 ) -> HTTPSRequestTarget:
     """Validate an HTTPS URL and its current resolved addresses.
 
@@ -476,6 +518,7 @@ def validate(
     Args:
         url: An absolute HTTPS URL.
         resolver: Optional resolver used for hostname validation.
+        allowed_hosts: Optional exact normalized host allowlist.
 
     Returns:
         The validated and normalized request target.
@@ -485,7 +528,7 @@ def validate(
         HTTPSTransportError: If hostname resolution fails.
     """
 
-    target = parse_https_url(url)
+    target = _validate_target(parse_https_url(url), _normalize_allowed_hosts(allowed_hosts))
     if target.ip_address is not None:
         return target
 
@@ -570,9 +613,10 @@ def validate_address(address: ResolvedAddress) -> ResolvedAddress:
 def validate_resolved_addresses(addresses: Iterable[ResolvedAddress]) -> tuple[ResolvedAddress, ...]:
     """Validate all answers from one hostname resolution.
 
-    Every answer must be a valid, globally routable address. A mixture of safe
-    and unsafe answers is rejected rather than reduced to the safe subset, so
-    callers cannot accidentally bypass DNS rebinding or mixed-answer policy.
+    Every answer must be a valid, globally routable address. Duplicate answers
+    are removed while preserving first-seen order. A mixture of safe and unsafe
+    answers is rejected rather than reduced to the safe subset, so callers
+    cannot accidentally bypass DNS rebinding or mixed-answer policy.
 
     Args:
         addresses: The complete set of numeric resolver answers.
@@ -589,11 +633,18 @@ def validate_resolved_addresses(addresses: Iterable[ResolvedAddress]) -> tuple[R
     if not resolved_addresses:
         raise _policy_error(NO_ADDRESSES)
 
-    safe_addresses: list[ResolvedAddress] = []
-    unsafe_errors: list[HTTPSPolicyError] = []
+    unique_addresses: list[ResolvedAddress] = []
+    seen_addresses: set[ResolvedAddress] = set()
     for address in resolved_addresses:
         if not isinstance(address, ResolvedAddress):
             raise _policy_error(INVALID_RESOLVED_ADDRESS)
+        if address not in seen_addresses:
+            seen_addresses.add(address)
+            unique_addresses.append(address)
+
+    safe_addresses: list[ResolvedAddress] = []
+    unsafe_errors: list[HTTPSPolicyError] = []
+    for address in unique_addresses:
         try:
             safe_addresses.append(validate_address(address))
         except HTTPSPolicyError as error:
@@ -602,7 +653,7 @@ def validate_resolved_addresses(addresses: Iterable[ResolvedAddress]) -> tuple[R
     if safe_addresses and unsafe_errors:
         raise _policy_error(
             MIXED_DNS_ANSWERS,
-            answer_count=len(resolved_addresses),
+            answer_count=len(unique_addresses),
             unsafe_answer_count=len(unsafe_errors),
         )
     if unsafe_errors:
@@ -681,9 +732,10 @@ class SystemAddressResolver:
         except (TypeError, ValueError, HTTPSPolicyError) as error:
             raise _transport_error(DNS_RESOLUTION_FAILED, error) from None
 
-        if not addresses:
+        unique_addresses = tuple(dict.fromkeys(addresses))
+        if not unique_addresses:
             raise HTTPSTransportError(DNS_NO_ADDRESSES)
-        return tuple(addresses)
+        return unique_addresses
 
 
 class SocketAddressConnector:
@@ -696,7 +748,35 @@ class SocketAddressConnector:
             connected_socket = socket.socket(address.family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
             connected_socket.settimeout(timeout)
             connected_socket.connect(address.sockaddr)
+            peer = connected_socket.getpeername()
+            if not isinstance(peer, tuple) or not peer or not isinstance(peer[0], str):
+                raise HTTPSTransportError(
+                    HTTP_IO_FAILED,
+                    retryable=False,
+                    details={"reason": "invalid_connected_peer"},
+                )
+            try:
+                peer_address = ipaddress.ip_address(peer[0])
+            except ValueError:
+                raise HTTPSTransportError(
+                    HTTP_IO_FAILED,
+                    retryable=False,
+                    details={"reason": "invalid_connected_peer"},
+                ) from None
+            if peer_address != address.address:
+                raise HTTPSTransportError(
+                    PEER_ADDRESS_MISMATCH,
+                    retryable=False,
+                    details={
+                        "expected_address": str(address.address),
+                        "actual_address": str(peer_address),
+                    },
+                )
             return connected_socket
+        except HTTPSTransportError:
+            if connected_socket is not None:
+                connected_socket.close()
+            raise
         except OSError as error:
             if connected_socket is not None:
                 connected_socket.close()
@@ -741,6 +821,16 @@ def _validate_max_redirects(max_redirects: int) -> None:
 def _validate_allow_cross_origin_redirects(allow_cross_origin_redirects: bool) -> None:
     if not isinstance(allow_cross_origin_redirects, bool):
         raise _policy_error(INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS)
+
+
+def _validate_revalidate_dns_on_reuse(revalidate_dns_on_reuse: bool) -> None:
+    if not isinstance(revalidate_dns_on_reuse, bool):
+        raise _policy_error(INVALID_REVALIDATE_DNS_ON_REUSE)
+
+
+def _validate_max_connection_attempts(max_connection_attempts: int) -> None:
+    if not isinstance(max_connection_attempts, int) or isinstance(max_connection_attempts, bool) or max_connection_attempts < 1:
+        raise _policy_error(INVALID_MAX_CONNECTION_ATTEMPTS)
 
 
 def _response_too_large(max_response_bytes: int) -> HTTPSTransportError:
@@ -861,7 +951,10 @@ def _normalize_body(body: bytes | bytearray | memoryview | str | None) -> bytes 
     raise _policy_error(INVALID_BODY)
 
 
-def _validate_target(target: HTTPSRequestTarget) -> HTTPSRequestTarget:
+def _validate_target(
+    target: HTTPSRequestTarget,
+    allowed_hosts: frozenset[str] = frozenset(),
+) -> HTTPSRequestTarget:
     if not isinstance(target, HTTPSRequestTarget):
         raise _policy_error(INVALID_URL)
     if not isinstance(target.hostname, str) or not isinstance(target.path, str) or not isinstance(target.query, str):
@@ -872,6 +965,7 @@ def _validate_target(target: HTTPSRequestTarget) -> HTTPSRequestTarget:
         raise _policy_error(INVALID_PORT)
     if target.port != _DEFAULT_HTTPS_PORT and not target.explicit_port:
         raise _policy_error(INVALID_URL)
+    _validate_url_length(len(_absolute_url_for_target(target)))
     _validate_url_characters(target.hostname + target.path + target.query)
     _require_ascii(AMBIGUOUS_ENCODING, target.hostname, target.path, target.query)
     if not target.path.startswith("/") or "?" in target.path or "#" in target.path or "#" in target.query:
@@ -881,6 +975,9 @@ def _validate_target(target: HTTPSRequestTarget) -> HTTPSRequestTarget:
     hostname_ip_address = _validate_hostname(target.hostname, bracketed=":" in target.hostname)
     if hostname_ip_address != target.ip_address:
         raise _policy_error(INVALID_HOST)
+    normalized_hostname = str(hostname_ip_address) if hostname_ip_address is not None else target.hostname.lower()
+    if allowed_hosts and normalized_hostname not in allowed_hosts:
+        raise _policy_error(HOST_NOT_ALLOWED, hostname=normalized_hostname)
     if target.ip_address is not None:
         validate_address(ResolvedAddress.from_ip(target.ip_address, target.port))
     return target
@@ -916,10 +1013,19 @@ class SafeHTTPSClient:
         resolver: AddressResolver | None = None,
         connector: AddressConnector | None = None,
         ssl_context: ssl.SSLContext | None = None,
+        *,
+        revalidate_dns_on_reuse: bool = False,
+        max_connection_attempts: int = _DEFAULT_MAX_CONNECTION_ATTEMPTS,
+        allowed_hosts: Iterable[str] | None = None,
     ) -> None:
+        _validate_revalidate_dns_on_reuse(revalidate_dns_on_reuse)
+        _validate_max_connection_attempts(max_connection_attempts)
         self.resolver = resolver if resolver is not None else SystemAddressResolver()
         self.connector = connector if connector is not None else SocketAddressConnector()
         self.ssl_context = ssl_context or _default_ssl_context()
+        self.revalidate_dns_on_reuse = revalidate_dns_on_reuse
+        self.max_connection_attempts = max_connection_attempts
+        self.allowed_hosts = _normalize_allowed_hosts(allowed_hosts)
         _validate_ssl_context(self.ssl_context)
         self._idle_connections: dict[tuple[str, str, int], list[_PooledConnection]] = {}
 
@@ -954,13 +1060,15 @@ class SafeHTTPSClient:
         - ``301`` and ``302`` convert ``POST`` to ``GET`` with no body,
           preserve ``GET`` and ``HEAD``, and otherwise preserve method/body.
 
-        Every followed hop performs fresh parsing, DNS resolution, and address
-        validation. A matching idle connection may be reused for a same-origin
-        hop; otherwise the client opens a direct numeric connection and
-        performs TLS hostname/certificate verification. Cross-origin redirects are blocked unless
-        ``allow_cross_origin_redirects=True``. When a cross-origin redirect is
-        allowed, ``Authorization``, ``Proxy-Authorization``, and ``Cookie``
-        headers are stripped before the redirected request.
+        Every followed hop performs fresh parsing and policy validation. A new
+        connection performs DNS resolution, address validation, and TLS
+        hostname/certificate verification. With the default
+        ``revalidate_dns_on_reuse=False``, a matching idle connection is reused
+        without a fresh DNS lookup. Set it to ``True`` to require current
+        resolver answers before pooled reuse. Cross-origin redirects are blocked
+        unless ``allow_cross_origin_redirects=True``. When a cross-origin
+        redirect is allowed, ``Authorization``, ``Proxy-Authorization``, and
+        ``Cookie`` headers are stripped before the redirected request.
 
         Args:
             method: An HTTP method token, such as ``"GET"`` or ``"POST"``.
@@ -990,7 +1098,10 @@ class SafeHTTPSClient:
         _validate_max_redirects(max_redirects)
         _validate_allow_cross_origin_redirects(allow_cross_origin_redirects)
 
-        current_target = _validate_target(parse_https_url(target) if isinstance(target, str) else target)
+        current_target = _validate_target(
+            parse_https_url(target) if isinstance(target, str) else target,
+            self.allowed_hosts,
+        )
         current_method = normalized_method
         current_body = _normalize_body(body)
         current_headers = _validate_headers(headers)
@@ -1021,7 +1132,7 @@ class SafeHTTPSClient:
                     details={"max_redirects": max_redirects},
                 )
 
-            next_target = _redirect_target(current_target, location)
+            next_target = _validate_target(_redirect_target(current_target, location), self.allowed_hosts)
             current_origin = _origin_for_target(current_target)
             next_origin = _origin_for_target(next_target)
             if current_origin != next_origin:
@@ -1064,9 +1175,13 @@ class SafeHTTPSClient:
         self.close()
 
     def _request_once(self, request: _PreparedRequest) -> HTTPSResponse:
-        addresses = self._resolve(request.target)
+        addresses: tuple[ResolvedAddress, ...] | None = None
+        if self.revalidate_dns_on_reuse:
+            addresses = self._resolve(request.target)
         pooled_connection = self._acquire_connection(request.target, addresses, request.timeout)
         if pooled_connection is None:
+            if addresses is None:
+                addresses = self._resolve(request.target)
             address, raw_socket = self._connect(addresses, request.timeout)
             tls_socket = self._wrap_tls(raw_socket, request.target.hostname)
             connection = http.client.HTTPConnection(request.target.hostname, request.target.port, timeout=request.timeout)
@@ -1081,7 +1196,8 @@ class SafeHTTPSClient:
 
     def _connect(self, addresses: Iterable[ResolvedAddress], timeout: float) -> tuple[ResolvedAddress, socket.socket]:
         last_connection_error: HTTPSTransportError | None = None
-        for address in addresses:
+        attempted_addresses = tuple(addresses)[: self.max_connection_attempts]
+        for address in attempted_addresses:
             try:
                 return address, self.connector.connect(address, timeout)
             except HTTPSTransportError as error:
@@ -1098,7 +1214,7 @@ class SafeHTTPSClient:
     def _acquire_connection(
         self,
         target: HTTPSRequestTarget,
-        addresses: tuple[ResolvedAddress, ...],
+        addresses: tuple[ResolvedAddress, ...] | None,
         timeout: float,
     ) -> _PooledConnection | None:
         self._expire_idle_connections()
@@ -1107,10 +1223,12 @@ class SafeHTTPSClient:
         if not pooled_connections:
             return None
 
-        validated_addresses = set(addresses)
+        validated_addresses = set(addresses) if addresses is not None else None
         while pooled_connections:
             pooled_connection = pooled_connections.pop()
-            if pooled_connection.address not in validated_addresses or pooled_connection.connection.sock is None:
+            if pooled_connection.connection.sock is None or (
+                validated_addresses is not None and pooled_connection.address not in validated_addresses
+            ):
                 pooled_connection.connection.close()
                 continue
             pooled_connection.last_used = time.monotonic()
@@ -1220,6 +1338,7 @@ __all__ = [
     "DNS_RESOLUTION_FAILED",
     "FRAGMENT_NOT_ALLOWED",
     "HOST_HEADER_NOT_ALLOWED",
+    "HOST_NOT_ALLOWED",
     "HTTP_IO_FAILED",
     "HTTP_PROTOCOL_FAILED",
     "HTTP_TIMEOUT",
@@ -1228,12 +1347,15 @@ __all__ = [
     "INVALID_HEADER",
     "INSECURE_TLS_CONTEXT",
     "INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS",
+    "INVALID_ALLOWED_HOSTS",
     "INVALID_FOLLOW_REDIRECTS",
+    "INVALID_MAX_CONNECTION_ATTEMPTS",
     "INVALID_MAX_REDIRECTS",
     "INVALID_MAX_RESPONSE_BYTES",
     "INVALID_METHOD",
     "INVALID_PORT",
     "INVALID_RESOLVED_ADDRESS",
+    "INVALID_REVALIDATE_DNS_ON_REUSE",
     "INVALID_TIMEOUT",
     "INVALID_URL",
     "IPV4_MAPPED_IPV6",
@@ -1241,6 +1363,7 @@ __all__ = [
     "MIXED_DNS_ANSWERS",
     "NO_ADDRESSES",
     "NON_ASCII_HOSTNAME",
+    "PEER_ADDRESS_MISMATCH",
     "CROSS_ORIGIN_REDIRECT",
     "REDIRECT_LIMIT_EXCEEDED",
     "REDIRECT_LOCATION_INVALID",
@@ -1255,6 +1378,7 @@ __all__ = [
     "UNSAFE_ADDRESS",
     "UNSUPPORTED_SCHEME",
     "USERINFO_NOT_ALLOWED",
+    "URL_TOO_LONG",
     "parse_https_url",
     "validate_address",
     "validate",
