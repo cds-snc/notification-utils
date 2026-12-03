@@ -293,6 +293,13 @@ def test_safe_client_rejects_invalid_host_allowlist():
     assert error.value.code == INVALID_ALLOWED_HOSTS
 
 
+def test_safe_client_rejects_an_explicitly_empty_host_allowlist():
+    with pytest.raises(HTTPSPolicyError) as error:
+        SafeHTTPSClient(allowed_hosts=[])
+
+    assert error.value.code == INVALID_ALLOWED_HOSTS
+
+
 def test_safe_client_rejects_invalid_reuse_and_attempt_configuration():
     with pytest.raises(HTTPSPolicyError) as reuse_error:
         SafeHTTPSClient(revalidate_dns_on_reuse=cast(bool, 1))
@@ -772,6 +779,43 @@ def test_socket_connector_rejects_a_peer_address_mismatch(monkeypatch):
     assert error.value.details == {
         "actual_address": "93.184.216.35",
         "expected_address": "93.184.216.34",
+        "actual_port": 443,
+        "expected_port": 443,
+    }
+    assert created[0].closed is True
+
+
+def test_socket_connector_rejects_a_peer_port_mismatch(monkeypatch):
+    created = []
+
+    class RewritingSocket:
+        def __init__(self, *args):
+            self.closed = False
+            created.append(self)
+
+        def settimeout(self, timeout):
+            pass
+
+        def connect(self, sockaddr):
+            pass
+
+        def getpeername(self):
+            return ("93.184.216.34", 443)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(safe_https.socket, "socket", RewritingSocket)
+
+    with pytest.raises(HTTPSTransportError) as error:
+        SocketAddressConnector().connect(ResolvedAddress.from_ip("93.184.216.34", 8443), 2.5)
+
+    assert error.value.code == PEER_ADDRESS_MISMATCH
+    assert error.value.details == {
+        "actual_address": "93.184.216.34",
+        "expected_address": "93.184.216.34",
+        "actual_port": 443,
+        "expected_port": 8443,
     }
     assert created[0].closed is True
 

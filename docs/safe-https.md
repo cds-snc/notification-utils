@@ -34,7 +34,6 @@ redirected = SafeHTTPSClient().request(
 The main entry points are:
 
 - `parse_https_url(url) -> HTTPSRequestTarget`: pure HTTPS parsing and target normalization.
-- `validate(url, resolver=None) -> HTTPSRequestTarget`: point-in-time URL/DNS/address-policy preflight validation without opening a socket or sending an HTTP request.
 - `validate(url, resolver=None, allowed_hosts=None) -> HTTPSRequestTarget`: the same preflight validation with an optional exact host allowlist.
 - `validate_address(address)` and `validate_resolved_addresses(addresses)`: pure address policy checks.
 - `SafeHTTPSClient(...).request(method, target, headers, body, timeout, max_response_bytes, follow_redirects, max_redirects, allow_cross_origin_redirects) -> HTTPSResponse`: one safe HTTPS exchange with optional bounded redirects.

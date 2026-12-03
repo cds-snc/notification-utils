@@ -26,11 +26,12 @@ Redirects are disabled by default and 3xx responses are returned unchanged.
 Set ``follow_redirects=True`` to enable bounded redirect handling for
 ``301``, ``302``, ``303``, ``307``, and ``308`` responses. Relative and
 absolute ``Location`` values are supported. Each redirect hop is parsed as a
-fresh HTTPS target and then independently resolved, address-validated,
-connected, and TLS-validated. Redirect loops and excessive redirect chains are
-rejected. Cross-origin redirects are blocked by default and require explicit
-opt-in; when allowed, sensitive headers are stripped before the cross-origin
-hop.
+fresh HTTPS target and policy-validated. A new connection is resolved,
+address-validated, connected, and TLS-validated; a matching pooled connection
+may be reused without a new DNS lookup. Redirect loops and excessive redirect
+chains are rejected. Cross-origin redirects are blocked by default and require
+explicit opt-in; when allowed, sensitive headers are stripped before the
+cross-origin hop.
 
 Policy violations raise :class:`HTTPSPolicyError`; DNS, connection, TLS, and
 HTTP failures raise :class:`HTTPSTransportError`. Both expose a stable
@@ -419,6 +420,8 @@ def _normalize_allowed_hosts(allowed_hosts: Iterable[str] | None) -> frozenset[s
         hosts = tuple(allowed_hosts)
     except TypeError:
         raise _policy_error(INVALID_ALLOWED_HOSTS) from None
+    if not hosts:
+        raise _policy_error(INVALID_ALLOWED_HOSTS)
 
     normalized_hosts: set[str] = set()
     for host in hosts:
@@ -749,7 +752,7 @@ class SocketAddressConnector:
             connected_socket.settimeout(timeout)
             connected_socket.connect(address.sockaddr)
             peer = connected_socket.getpeername()
-            if not isinstance(peer, tuple) or not peer or not isinstance(peer[0], str):
+            if not isinstance(peer, tuple) or len(peer) < 2 or not isinstance(peer[0], str) or not _is_valid_port(peer[1]):
                 raise HTTPSTransportError(
                     HTTP_IO_FAILED,
                     retryable=False,
@@ -763,13 +766,16 @@ class SocketAddressConnector:
                     retryable=False,
                     details={"reason": "invalid_connected_peer"},
                 ) from None
-            if peer_address != address.address:
+            peer_port = peer[1]
+            if peer_address != address.address or peer_port != address.port:
                 raise HTTPSTransportError(
                     PEER_ADDRESS_MISMATCH,
                     retryable=False,
                     details={
                         "expected_address": str(address.address),
                         "actual_address": str(peer_address),
+                        "expected_port": address.port,
+                        "actual_port": peer_port,
                     },
                 )
             return connected_socket
