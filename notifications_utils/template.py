@@ -398,7 +398,7 @@ class HTMLEmailTemplate(WithSubjectTemplate):
         asset_domain=None,
         show_header=None,
         show_footer=None,
-        enable_inline_images=False
+        enable_inline_images=False,
     ):
         super().__init__(template, values, jinja_path=jinja_path)
         self.fip_banner_english = fip_banner_english
