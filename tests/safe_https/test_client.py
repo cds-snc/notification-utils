@@ -7,6 +7,9 @@ import socket
 import ssl
 from typing import NamedTuple, cast
 
+import notifications_utils._https_client as https_client
+import notifications_utils._https_connector as https_connector
+import notifications_utils._https_resolver as https_resolver
 import notifications_utils.safe_https as safe_https
 import pytest
 from notifications_utils.safe_https import (
@@ -96,7 +99,7 @@ def test_system_resolver_requests_uncached_a_and_aaaa_answers(monkeypatch):
             (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("2001:4860:4860::8888", port, 0, 0)),
         ]
 
-    monkeypatch.setattr(safe_https.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(https_resolver.socket, "getaddrinfo", fake_getaddrinfo)
     addresses = SystemAddressResolver().resolve("callback.example", 8443)
 
     assert [str(address.address) for address in addresses] == ["93.184.216.34", "2001:4860:4860::8888"]
@@ -113,7 +116,7 @@ def test_system_resolver_maps_dns_failures_to_transport_error(monkeypatch):
     def failing_getaddrinfo(*args, **kwargs):
         raise socket.gaierror("secret host detail")
 
-    monkeypatch.setattr(safe_https.socket, "getaddrinfo", failing_getaddrinfo)
+    monkeypatch.setattr(https_resolver.socket, "getaddrinfo", failing_getaddrinfo)
 
     with pytest.raises(HTTPSTransportError) as error:
         SystemAddressResolver().resolve("callback.example", 443)
@@ -126,7 +129,7 @@ def test_system_resolver_maps_dns_failures_to_transport_error(monkeypatch):
 
 
 def test_system_resolver_maps_empty_answers_to_transport_error(monkeypatch):
-    monkeypatch.setattr(safe_https.socket, "getaddrinfo", lambda *args, **kwargs: [])
+    monkeypatch.setattr(https_resolver.socket, "getaddrinfo", lambda *args, **kwargs: [])
 
     with pytest.raises(HTTPSTransportError) as error:
         SystemAddressResolver().resolve("callback.example", 443)
@@ -158,7 +161,7 @@ def test_socket_connector_connects_to_numeric_validated_sockaddr(monkeypatch):
         def close(self):
             self.closed = True
 
-    monkeypatch.setattr(safe_https.socket, "socket", RecordingSocket)
+    monkeypatch.setattr(https_connector.socket, "socket", RecordingSocket)
     address = ResolvedAddress.from_ip("93.184.216.34", 8443)
 
     connected_socket = SocketAddressConnector().connect(address, 2.5)
@@ -214,7 +217,7 @@ def test_socket_connector_rejects_peer_mismatch(monkeypatch, address, peer, deta
         def close(self):
             self.closed = True
 
-    monkeypatch.setattr(safe_https.socket, "socket", RewritingSocket)
+    monkeypatch.setattr(https_connector.socket, "socket", RewritingSocket)
 
     with pytest.raises(HTTPSTransportError) as error:
         SocketAddressConnector().connect(address, 2.5)
@@ -255,7 +258,7 @@ def test_socket_connector_rejects_invalid_connected_peer(monkeypatch, peer):
         def close(self):
             self.closed = True
 
-    monkeypatch.setattr(safe_https.socket, "socket", RewritingSocket)
+    monkeypatch.setattr(https_connector.socket, "socket", RewritingSocket)
 
     with pytest.raises(HTTPSTransportError) as error:
         SocketAddressConnector().connect(ResolvedAddress.from_ip("93.184.216.34"), 2.5)
@@ -267,7 +270,7 @@ def test_socket_connector_rejects_invalid_connected_peer(monkeypatch, peer):
 
 
 def test_socket_connector_revalidates_address_before_opening_socket(monkeypatch):
-    monkeypatch.setattr(safe_https.socket, "socket", lambda *args: pytest.fail("socket must not open"))
+    monkeypatch.setattr(https_connector.socket, "socket", lambda *args: pytest.fail("socket must not open"))
 
     with pytest.raises(HTTPSPolicyError) as error:
         SocketAddressConnector().connect(ResolvedAddress.from_ip("10.0.0.1"), 2.5)
@@ -378,7 +381,7 @@ def test_safe_client_uses_falsey_injected_resolver(fake_http, monkeypatch):
     connector = FakeConnector()
     tls_context = FakeTLSContext()
     monkeypatch.setattr(
-        safe_https,
+        https_client,
         "SystemAddressResolver",
         lambda: pytest.fail("SystemAddressResolver must not be used when resolver is injected"),
     )
@@ -403,7 +406,7 @@ def test_safe_client_uses_falsey_injected_connector(fake_http, monkeypatch):
     resolver = FakeResolver([("93.184.216.34",)])
     tls_context = FakeTLSContext()
     monkeypatch.setattr(
-        safe_https,
+        https_client,
         "SocketAddressConnector",
         lambda: pytest.fail("SocketAddressConnector must not be constructed when connector is injected"),
     )
@@ -519,7 +522,7 @@ def test_safe_client_evicts_oldest_idle_connection_when_pool_is_full(fake_http, 
         FakeHTTPResponse(will_close=False),
         FakeHTTPResponse(will_close=False),
     ]
-    monkeypatch.setattr(safe_https, "_MAX_IDLE_CONNECTIONS", 1)
+    monkeypatch.setattr(https_client, "_MAX_IDLE_CONNECTIONS", 1)
     harness = make_client()
 
     harness.client.request("GET", "https://callback.example/first")
@@ -537,7 +540,7 @@ def test_safe_client_expires_idle_connections_before_reuse(fake_http, monkeypatc
         FakeHTTPResponse(will_close=False),
         FakeHTTPResponse(will_close=False),
     ]
-    monkeypatch.setattr(safe_https, "_IDLE_CONNECTION_TIMEOUT_SECONDS", 0.0)
+    monkeypatch.setattr(https_client, "_IDLE_CONNECTION_TIMEOUT_SECONDS", 0.0)
     harness = make_client()
 
     harness.client.request("GET", "https://callback.example/first")
@@ -578,9 +581,9 @@ def test_connection_pool_updates_real_socket_timeout_on_reuse(fake_http):
 
 
 def test_connection_pool_closes_connections_without_sockets():
-    pool = safe_https._ConnectionPool()
+    pool = https_client._ConnectionPool()
     connection = FakeHTTPConnection("callback.example", 443, 1.0)
-    pooled_connection = safe_https._PooledConnection(
+    pooled_connection = https_client._PooledConnection(
         origin=("https", "callback.example", 443),
         address=ResolvedAddress.from_ip("93.184.216.34"),
         connection=cast(http.client.HTTPConnection, connection),
@@ -1509,7 +1512,7 @@ def test_safe_client_propagates_resolver_security_errors_unchanged(fake_http):
     ],
 )
 def test_system_resolver_maps_malformed_records_to_transport_error(monkeypatch, records, exception_type):
-    monkeypatch.setattr(safe_https.socket, "getaddrinfo", lambda *args, **kwargs: records)
+    monkeypatch.setattr(https_resolver.socket, "getaddrinfo", lambda *args, **kwargs: records)
 
     with pytest.raises(HTTPSTransportError) as error:
         SystemAddressResolver().resolve("callback.example", 443)
@@ -1523,7 +1526,7 @@ def test_system_resolver_maps_value_errors_from_getaddrinfo(monkeypatch):
     def failing_getaddrinfo(*args, **kwargs):
         raise ValueError("embedded null character")
 
-    monkeypatch.setattr(safe_https.socket, "getaddrinfo", failing_getaddrinfo)
+    monkeypatch.setattr(https_resolver.socket, "getaddrinfo", failing_getaddrinfo)
 
     with pytest.raises(HTTPSTransportError) as error:
         SystemAddressResolver().resolve("callback.example", 443)
@@ -1537,12 +1540,12 @@ def test_system_resolver_ignores_non_internet_address_families(monkeypatch):
         getaddrinfo_record(socket.AF_UNIX, "/tmp/socket"),
         getaddrinfo_record(socket.AF_INET, ("93.184.216.34", 443)),
     ]
-    monkeypatch.setattr(safe_https.socket, "getaddrinfo", lambda *args, **kwargs: records)
+    monkeypatch.setattr(https_resolver.socket, "getaddrinfo", lambda *args, **kwargs: records)
 
     addresses = SystemAddressResolver().resolve("callback.example", 443)
     assert [str(address.address) for address in addresses] == ["93.184.216.34"]
 
-    monkeypatch.setattr(safe_https.socket, "getaddrinfo", lambda *args, **kwargs: records[:1])
+    monkeypatch.setattr(https_resolver.socket, "getaddrinfo", lambda *args, **kwargs: records[:1])
     with pytest.raises(HTTPSTransportError) as error:
         SystemAddressResolver().resolve("callback.example", 443)
 
@@ -1575,7 +1578,7 @@ def test_socket_connector_maps_connect_failures_and_closes_socket(monkeypatch, c
         def close(self):
             self.closed = True
 
-    monkeypatch.setattr(safe_https.socket, "socket", FailingSocket)
+    monkeypatch.setattr(https_connector.socket, "socket", FailingSocket)
 
     with pytest.raises(HTTPSTransportError) as error:
         SocketAddressConnector().connect(ResolvedAddress.from_ip("93.184.216.34"), 1.0)
@@ -1590,7 +1593,7 @@ def test_socket_connector_maps_socket_creation_failure(monkeypatch):
     def failing_socket(*args):
         raise OSError("too many open files")
 
-    monkeypatch.setattr(safe_https.socket, "socket", failing_socket)
+    monkeypatch.setattr(https_connector.socket, "socket", failing_socket)
 
     with pytest.raises(HTTPSTransportError) as error:
         SocketAddressConnector().connect(ResolvedAddress.from_ip("93.184.216.34"), 1.0)

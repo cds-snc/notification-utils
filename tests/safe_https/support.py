@@ -4,8 +4,8 @@ import socket
 import ssl
 from typing import NamedTuple, cast
 
+import notifications_utils._https_client as https_client
 import pytest
-from notifications_utils import safe_https
 from notifications_utils.safe_https import HTTPSRedirectPolicy, ResolvedAddress, SafeHTTPSClient
 
 
@@ -139,7 +139,7 @@ def fake_http(monkeypatch):
     FakeHTTPConnection.response = FakeHTTPResponse()
     FakeHTTPConnection.responses = None
     FakeHTTPConnection.request_error = None
-    monkeypatch.setattr(safe_https.http.client, "HTTPConnection", FakeHTTPConnection)
+    monkeypatch.setattr(https_client.http.client, "HTTPConnection", FakeHTTPConnection)
     return FakeHTTPConnection
 
 

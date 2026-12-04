@@ -72,6 +72,12 @@ The main entry points are:
 - `SystemAddressResolver` and `SocketAddressConnector`: default production implementations.
 - `HTTPSPolicyError` and `HTTPSTransportError`: structured failure types.
 
+Internally, the implementation follows the same stages as the public API:
+target policy produces a normalized target, address policy validates resolver
+answers, the connector opens a numeric socket, and the client performs the
+HTTPS exchange. Those stages are private implementation details; consumers
+should continue importing the supported API from `notifications_utils.safe_https`.
+
 Preflight validation example:
 
 ```python
