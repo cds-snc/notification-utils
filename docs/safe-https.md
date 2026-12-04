@@ -7,7 +7,7 @@ The safe HTTPS API in `notifications-utils` is framework-neutral and is intended
 Import the shared policy and transport directly from `notifications_utils.safe_https`:
 
 ```python
-from notifications_utils.safe_https import SafeHTTPSClient, parse_https_url, validate
+from notifications_utils.safe_https import HTTPMethod, SafeHTTPSClient, parse_https_url, validate
 
 target = parse_https_url(endpoint_url)
 preflight = validate(endpoint_url)
@@ -15,7 +15,7 @@ response = SafeHTTPSClient(
     revalidate_dns_on_reuse=False,
     max_connection_attempts=4,
 ).request(
-    "POST",
+    HTTPMethod.POST,
     target,
     headers={"Content-Type": "application/json"},
     body=payload,
@@ -36,7 +36,8 @@ The main entry points are:
 - `parse_https_url(url) -> HTTPSRequestTarget`: pure HTTPS parsing and target normalization.
 - `validate(url, resolver=None, allowed_hosts=None) -> HTTPSRequestTarget`: the same preflight validation with an optional exact host allowlist.
 - `validate_address(address)` and `validate_resolved_addresses(addresses)`: pure address policy checks.
-- `SafeHTTPSClient(...).request(method, target, headers, body, timeout, max_response_bytes, follow_redirects, max_redirects, allow_cross_origin_redirects) -> HTTPSResponse`: one safe HTTPS exchange with optional bounded redirects.
+- `HTTPMethod`: optional helper enum for common request methods (`GET`, `POST`, `PUT`, `PATCH`, etc.).
+- `SafeHTTPSClient(...).request(method, target, headers, body, timeout, max_response_bytes, follow_redirects, max_redirects, allow_cross_origin_redirects) -> HTTPSResponse`: one safe HTTPS exchange with optional bounded redirects. `method` accepts either an `HTTPMethod` value or a valid method token string.
 - `SafeHTTPSClient.close()`: close the client's idle keep-alive connections; the client also supports context-manager cleanup.
 - `HTTPSResponse`: status code, reason, response headers, and fully read, size-bounded response body.
 - `AddressResolver` and `AddressConnector`: injectable resolver and numeric-socket seams for tests.

@@ -54,6 +54,7 @@ from notifications_utils.safe_https import (
     UNSUPPORTED_SCHEME,
     URL_TOO_LONG,
     USERINFO_NOT_ALLOWED,
+    HTTPMethod,
     HTTPSPolicyError,
     HTTPSTransportError,
     ResolvedAddress,
@@ -828,6 +829,14 @@ def test_safe_client_normalizes_body_to_bytes(fake_http, body, expected):
     harness.client.request("POST", "https://callback.example/hook", body=body)
 
     assert fake_http.instances[0].requests[0][2] == expected
+
+
+def test_safe_client_accepts_http_method_enum(fake_http):
+    harness = make_client()
+
+    harness.client.request(HTTPMethod.POST, "https://callback.example/hook")
+
+    assert fake_http.instances[0].requests[0][0] == "POST"
 
 
 def test_safe_client_allows_horizontal_tab_in_header_values(fake_http):

@@ -50,6 +50,7 @@ import socket
 import ssl
 import time
 from dataclasses import dataclass
+from enum import Enum
 from types import MappingProxyType
 from typing import Iterable, Mapping, Protocol, TypeAlias
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -292,6 +293,20 @@ class HTTPSRequestTarget:
     def host_header(self) -> str:
         host = f"[{self.hostname}]" if isinstance(self.ip_address, ipaddress.IPv6Address) else self.hostname
         return f"{host}:{self.port}" if self.explicit_port else host
+
+
+class HTTPMethod(str, Enum):
+    """Common HTTP methods accepted by :class:`SafeHTTPSClient`."""
+
+    CONNECT = "CONNECT"
+    DELETE = "DELETE"
+    GET = "GET"
+    HEAD = "HEAD"
+    OPTIONS = "OPTIONS"
+    PATCH = "PATCH"
+    POST = "POST"
+    PUT = "PUT"
+    TRACE = "TRACE"
 
 
 class AddressResolver(Protocol):
@@ -854,7 +869,9 @@ def _read_limited_body(response: http.client.HTTPResponse, max_response_bytes: i
     return body
 
 
-def _validate_method(method: str) -> str:
+def _validate_method(method: HTTPMethod | str) -> str:
+    if isinstance(method, HTTPMethod):
+        return method.value
     if not isinstance(method, str) or not _HTTP_TOKEN.fullmatch(method):
         raise _policy_error(INVALID_METHOD)
     return method.upper()
@@ -1144,7 +1161,7 @@ class SafeHTTPSClient:
 
     def request(
         self,
-        method: str,
+        method: HTTPMethod | str,
         target: str | HTTPSRequestTarget,
         *,
         headers: Mapping[str, str] | None = None,
@@ -1184,7 +1201,8 @@ class SafeHTTPSClient:
         ``Cookie`` headers are stripped before the redirected request.
 
         Args:
-            method: An HTTP method token, such as ``"GET"`` or ``"POST"``.
+            method: An HTTP method token, such as ``"GET"`` or ``"POST"``,
+                or a :class:`HTTPMethod` enum value.
             target: An HTTPS URL or parsed request target.
             headers: Optional ASCII request headers. ``Host`` is managed by
                 the client and cannot be supplied.
@@ -1219,7 +1237,7 @@ class SafeHTTPSClient:
 
     def _prepare_request(
         self,
-        method: str,
+        method: HTTPMethod | str,
         target: str | HTTPSRequestTarget,
         *,
         headers: Mapping[str, str] | None,
@@ -1450,6 +1468,7 @@ __all__ = [
     "AMBIGUOUS_ENCODING",
     "AddressConnector",
     "AddressResolver",
+    "HTTPMethod",
     "HTTPSPolicyError",
     "HTTPSResponse",
     "HTTPSSecurityError",
