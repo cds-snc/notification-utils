@@ -1,3 +1,4 @@
+# ruff: noqa: F401
 import dataclasses
 import http.client
 import io
@@ -65,604 +66,23 @@ from notifications_utils.safe_https import (
     validate_resolved_addresses,
 )
 
-
-class FakeResolver:
-    def __init__(self, answer_sets, error=None):
-        self.answer_sets = [tuple(answer_set) for answer_set in answer_sets]
-        self.error = error
-        self.calls = []
-        self.call_index = 0
-
-    def resolve(self, hostname, port):
-        self.calls.append((hostname, port))
-        if self.error is not None:
-            raise self.error
-        answer_ips = self.answer_sets[min(self.call_index, len(self.answer_sets) - 1)]
-        self.call_index += 1
-        return tuple(ResolvedAddress.from_ip(answer_ip, port) for answer_ip in answer_ips)
-
-
-class FakeSocket:
-    def __init__(self):
-        self.closed = False
-
-    def close(self):
-        self.closed = True
-
-
-class FakeConnector:
-    def __init__(self, error=None):
-        self.error = error
-        self.calls = []
-        self.sockets = []
-
-    def connect(self, address, timeout):
-        self.calls.append((address, timeout))
-        if self.error is not None:
-            raise self.error
-        connected_socket = FakeSocket()
-        self.sockets.append(connected_socket)
-        return connected_socket
-
-
-class ScriptedConnector:
-    """Fail or succeed per connection attempt; ``None`` in ``outcomes`` means success."""
-
-    def __init__(self, outcomes):
-        self.outcomes = list(outcomes)
-        self.calls = []
-        self.sockets = []
-
-    def connect(self, address, timeout):
-        self.calls.append((address, timeout))
-        outcome = self.outcomes[len(self.calls) - 1]
-        if outcome is not None:
-            raise outcome
-        connected_socket = FakeSocket()
-        self.sockets.append(connected_socket)
-        return connected_socket
-
-
-def getaddrinfo_record(family, sockaddr):
-    return (family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)
-
-
-class FakeTLSContext:
-    def __init__(self, error=None):
-        self.error = error
-        self.calls = []
-
-    def wrap_socket(self, raw_socket, server_hostname):
-        self.calls.append((raw_socket, server_hostname))
-        if self.error is not None:
-            raise self.error
-        return raw_socket
-
-
-class FakeHTTPResponse:
-    def __init__(self, status=200, reason="OK", headers=(), body=b"", length=None, will_close=True):
-        self.status = status
-        self.reason = reason
-        self.headers = tuple(headers)
-        self.body = body
-        self.length = length
-        self.will_close = will_close
-        self.read_sizes = []
-
-    def read(self, amt=None):
-        self.read_sizes.append(amt)
-        return self.body if amt is None else self.body[:amt]
-
-    def getheaders(self):
-        return self.headers
-
-
-class FakeHTTPConnection:
-    instances: list["FakeHTTPConnection"] = []
-    response = FakeHTTPResponse()
-    responses: list[FakeHTTPResponse] | None = None
-    request_error = None
-
-    def __init__(self, host, port, timeout):
-        self.host = host
-        self.port = port
-        self.timeout = timeout
-        self.sock = None
-        self.closed = False
-        self.requests = []
-        self.__class__.instances.append(self)
-
-    def request(self, method, target, body, headers, encode_chunked):
-        self.requests.append((method, target, body, headers, encode_chunked))
-        if self.__class__.request_error is not None:
-            raise self.__class__.request_error
-
-    def getresponse(self):
-        if self.__class__.responses is not None:
-            if not self.__class__.responses:
-                raise AssertionError("no fake HTTP response configured")
-            return self.__class__.responses.pop(0)
-        return self.__class__.response
-
-    def close(self):
-        self.closed = True
-        if self.sock is not None:
-            self.sock.close()
-
-
-@pytest.fixture
-def fake_http(monkeypatch):
-    FakeHTTPConnection.instances = []
-    FakeHTTPConnection.response = FakeHTTPResponse()
-    FakeHTTPConnection.responses = None
-    FakeHTTPConnection.request_error = None
-    monkeypatch.setattr(safe_https.http.client, "HTTPConnection", FakeHTTPConnection)
-    return FakeHTTPConnection
-
-
-class ClientHarness(NamedTuple):
-    client: SafeHTTPSClient
-    resolver: FakeResolver
-    connector: FakeConnector | ScriptedConnector
-    tls_context: FakeTLSContext
-
-
-def make_client(answer_sets=(("93.184.216.34",),), connector=None, tls_context=None, resolver=None, **client_kwargs):
-    resolver = resolver or FakeResolver(answer_sets)
-    connector = connector or FakeConnector()
-    tls_context = tls_context or FakeTLSContext()
-    client = SafeHTTPSClient(
-        resolver=resolver,
-        connector=connector,
-        ssl_context=cast(ssl.SSLContext, tls_context),
-        **client_kwargs,
-    )
-    return ClientHarness(client, resolver, connector, tls_context)
-
-
-@pytest.mark.parametrize(
-    ("url", "code"),
-    [
-        ("http://example.com/hook", UNSUPPORTED_SCHEME),
-        ("ftp://example.com/hook", UNSUPPORTED_SCHEME),
-        ("https://user:password@example.com/hook", USERINFO_NOT_ALLOWED),
-        ("https://example.com/hook#fragment", FRAGMENT_NOT_ALLOWED),
-        ("https://example.com:0/hook", INVALID_PORT),
-        ("https://example.com:65536/hook", INVALID_PORT),
-        ("https://example.com:unknown/hook", INVALID_PORT),
-        ("https://example.com/%", AMBIGUOUS_ENCODING),
-        ("https://example.com/%ZZ", AMBIGUOUS_ENCODING),
-        ("https://example.com/%0a", AMBIGUOUS_ENCODING),
-        ("https://example.com%2eexample/hook", AMBIGUOUS_ENCODING),
-        ("https://example.com\\hook", AMBIGUOUS_ENCODING),
-        ("https://example.com/call back", AMBIGUOUS_ENCODING),
-        ("https://example.com.", INVALID_HOST),
-        ("https://example..com", INVALID_HOST),
-        ("https://example_com", INVALID_HOST),
-        ("https://éxample.com", NON_ASCII_HOSTNAME),
-        ("https://[2001:db8::1", INVALID_URL),
-    ],
+from tests.safe_https.support import (
+    ALL_HEADER_NAME_CHARACTERS,
+    ALL_HEADER_VALUE_CHARACTERS,
+    MAX_LENGTH_HOSTNAME,
+    ClientHarness,
+    FakeConnector,
+    FakeHTTPConnection,
+    FakeHTTPResponse,
+    FakeResolver,
+    FakeTLSContext,
+    ScriptedConnector,
+    getaddrinfo_record,
+    make_client,
+    make_real_response,
+    make_wire_client,
+    redirect_policy,
 )
-def test_parse_https_url_rejects_unsafe_syntax(url, code):
-    with pytest.raises(HTTPSPolicyError) as error:
-        parse_https_url(url)
-
-    assert error.value.code == code
-    assert error.value.category == "policy"
-    assert error.value.retryable is False
-
-
-def test_parse_https_url_normalizes_hostname_and_request_target():
-    target = parse_https_url("https://Example.COM:8443/hook?event=delivered")
-
-    assert target.hostname == "example.com"
-    assert target.port == 8443
-    assert target.path == "/hook"
-    assert target.query == "event=delivered"
-    assert target.request_target == "/hook?event=delivered"
-    assert target.host_header == "example.com:8443"
-    assert target.explicit_port is True
-
-
-def test_parse_https_url_rejects_overlong_urls():
-    with pytest.raises(HTTPSPolicyError) as error:
-        parse_https_url("https://example.com/" + "a" * 8192)
-
-    assert error.value.code == URL_TOO_LONG
-    assert error.value.details == {"max_url_length": 8192, "url_length": 8212}
-
-
-def test_safe_client_enforces_an_exact_host_allowlist(fake_http):
-    harness = make_client(allowed_hosts={"callback.example"})
-
-    harness.client.request("GET", "https://callback.example/hook")
-    assert harness.resolver.calls == [("callback.example", 443)]
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        harness.client.request("GET", "https://other.example/hook")
-
-    assert error.value.code == HOST_NOT_ALLOWED
-    assert error.value.details == {"hostname": "other.example"}
-    assert harness.resolver.calls == [("callback.example", 443)]
-
-
-def test_safe_client_rejects_invalid_host_allowlist():
-    with pytest.raises(HTTPSPolicyError) as error:
-        SafeHTTPSClient(allowed_hosts={"*.example"})
-
-    assert error.value.code == INVALID_ALLOWED_HOSTS
-
-
-def test_safe_client_rejects_an_explicitly_empty_host_allowlist():
-    with pytest.raises(HTTPSPolicyError) as error:
-        SafeHTTPSClient(allowed_hosts=[])
-
-    assert error.value.code == INVALID_ALLOWED_HOSTS
-
-
-def test_safe_client_rejects_invalid_reuse_and_attempt_configuration():
-    with pytest.raises(HTTPSPolicyError) as reuse_error:
-        SafeHTTPSClient(revalidate_dns_on_reuse=cast(bool, 1))
-    with pytest.raises(HTTPSPolicyError) as attempts_error:
-        SafeHTTPSClient(max_connection_attempts=0)
-
-    assert reuse_error.value.code == INVALID_REVALIDATE_DNS_ON_REUSE
-    assert attempts_error.value.code == INVALID_MAX_CONNECTION_ATTEMPTS
-
-
-def test_parse_https_url_normalizes_public_ipv6_literal():
-    target = parse_https_url("https://[2001:4860:4860::8888]/hook")
-
-    assert target.ip_address == ipaddress.ip_address("2001:4860:4860::8888")
-    assert target.host_header == "[2001:4860:4860::8888]"
-
-
-def test_validate_hostname_returns_normalized_target_without_opening_connection(monkeypatch):
-    resolver = FakeResolver([("93.184.216.34",)])
-    monkeypatch.setattr(
-        safe_https.http.client,
-        "HTTPConnection",
-        lambda *args, **kwargs: pytest.fail("HTTP connection must not be created by validate"),
-    )
-    monkeypatch.setattr(
-        safe_https.SocketAddressConnector,
-        "connect",
-        lambda *args, **kwargs: pytest.fail("connector must not be used by validate"),
-    )
-    monkeypatch.setattr(
-        safe_https,
-        "_default_ssl_context",
-        lambda: pytest.fail("TLS context must not be created by validate"),
-    )
-
-    target = validate("https://Example.COM:8443/hook", resolver=resolver)
-
-    assert target.hostname == "example.com"
-    assert target.port == 8443
-    assert target.path == "/hook"
-    assert target.query == ""
-    assert resolver.calls == [("example.com", 8443)]
-
-
-def test_validate_uses_injected_resolver_without_constructing_system_resolver(monkeypatch):
-    resolver = FakeResolver([("93.184.216.34",)])
-    monkeypatch.setattr(
-        safe_https,
-        "SystemAddressResolver",
-        lambda: pytest.fail("SystemAddressResolver must not be used when resolver is injected"),
-    )
-
-    target = validate("https://example.com/hook", resolver=resolver)
-
-    assert target.hostname == "example.com"
-    assert resolver.calls == [("example.com", 443)]
-
-
-def test_validate_uses_falsey_injected_resolver(monkeypatch):
-    class FalseyResolver(FakeResolver):
-        def __bool__(self):
-            return False
-
-    resolver = FalseyResolver([("93.184.216.34",)])
-    monkeypatch.setattr(
-        safe_https,
-        "SystemAddressResolver",
-        lambda: pytest.fail("SystemAddressResolver must not be used when resolver is injected"),
-    )
-
-    target = validate("https://example.com/hook", resolver=resolver)
-
-    assert target.hostname == "example.com"
-    assert resolver.calls == [("example.com", 443)]
-
-
-def test_validate_uses_system_resolver_when_no_resolver_is_injected(monkeypatch):
-    calls: list[tuple[str] | tuple[str, int]] = []
-
-    class RecordingResolver:
-        def __init__(self):
-            calls.append(("init",))
-
-        def resolve(self, hostname, port):
-            calls.append((hostname, port))
-            return (ResolvedAddress.from_ip("93.184.216.34", port),)
-
-    monkeypatch.setattr(safe_https, "SystemAddressResolver", RecordingResolver)
-
-    target = validate("https://Example.COM:8443/hook")
-
-    assert target.hostname == "example.com"
-    assert target.port == 8443
-    assert calls == [("init",), ("example.com", 8443)]
-
-
-@pytest.mark.parametrize(
-    ("url", "code"),
-    [
-        ("http://example.com/hook", UNSUPPORTED_SCHEME),
-        ("https://", INVALID_URL),
-        ("https://example.com:unknown/hook", INVALID_PORT),
-        ("https://user@example.com/hook", USERINFO_NOT_ALLOWED),
-        ("https://example.com/hook#fragment", FRAGMENT_NOT_ALLOWED),
-        ("https://example.com/%ZZ", AMBIGUOUS_ENCODING),
-        ("https://example..com/hook", INVALID_HOST),
-    ],
-)
-def test_validate_rejects_invalid_urls_before_resolution(url, code):
-    resolver = FakeResolver([("93.184.216.34",)])
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate(url, resolver=resolver)
-
-    assert error.value.code == code
-    assert resolver.calls == []
-
-
-def test_validate_accepts_public_ip_literals_without_resolution():
-    resolver = FakeResolver([("93.184.216.34",)])
-
-    target = validate("https://8.8.8.8:8443/hook", resolver=resolver)
-
-    assert target.hostname == "8.8.8.8"
-    assert target.port == 8443
-    assert target.path == "/hook"
-    assert target.ip_address == ipaddress.ip_address("8.8.8.8")
-    assert resolver.calls == []
-
-
-@pytest.mark.parametrize(
-    ("url", "code"),
-    [
-        ("https://10.0.0.1/hook", UNSAFE_ADDRESS),
-        ("https://127.0.0.1/hook", UNSAFE_ADDRESS),
-        ("https://169.254.169.254/hook", METADATA_ADDRESS),
-        ("https://[::1]/hook", UNSAFE_ADDRESS),
-        ("https://[::ffff:8.8.8.8]/hook", IPV4_MAPPED_IPV6),
-    ],
-)
-def test_validate_rejects_unsafe_ip_literals_without_resolution(url, code):
-    resolver = FakeResolver([("93.184.216.34",)])
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate(url, resolver=resolver)
-
-    assert error.value.code == code
-    assert resolver.calls == []
-
-
-def test_validate_accepts_hostname_with_multiple_safe_dns_answers():
-    resolver = FakeResolver([("93.184.216.34", "2001:4860:4860::8888")])
-
-    target = validate("https://callback.example/hook", resolver=resolver)
-
-    assert target.hostname == "callback.example"
-    assert target.port == 443
-    assert target.path == "/hook"
-    assert resolver.calls == [("callback.example", 443)]
-
-
-@pytest.mark.parametrize(
-    ("resolved_ip", "code"),
-    [
-        ("10.0.0.1", UNSAFE_ADDRESS),
-        ("169.254.169.254", METADATA_ADDRESS),
-        ("127.0.0.1", UNSAFE_ADDRESS),
-        ("169.254.1.1", UNSAFE_ADDRESS),
-        ("192.0.2.1", UNSAFE_ADDRESS),
-        ("::ffff:8.8.8.8", IPV4_MAPPED_IPV6),
-    ],
-)
-def test_validate_rejects_unsafe_dns_answers(resolved_ip, code):
-    resolver = FakeResolver([(resolved_ip,)])
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate("https://callback.example/hook", resolver=resolver)
-
-    assert error.value.code == code
-
-
-def test_validate_rejects_scoped_ipv6_dns_answers():
-    class ScopedResolver:
-        def resolve(self, hostname, port):
-            return (ResolvedAddress.from_ip("2001:4860:4860::8888", port, scope_id=2),)
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate("https://callback.example/hook", resolver=ScopedResolver())
-
-    assert error.value.code == UNSAFE_ADDRESS
-    assert error.value.details == {"address": "2001:4860:4860::8888", "reason": "scoped_address"}
-
-
-def test_validate_rejects_mixed_safe_and_unsafe_dns_answers():
-    resolver = FakeResolver([("93.184.216.34", "10.0.0.1")])
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate("https://callback.example/hook", resolver=resolver)
-
-    assert error.value.code == MIXED_DNS_ANSWERS
-    assert error.value.details == {"answer_count": 2, "unsafe_answer_count": 1}
-
-
-def test_validate_rejects_empty_dns_answers():
-    resolver = FakeResolver([()])
-
-    with pytest.raises(HTTPSTransportError) as error:
-        validate("https://callback.example/hook", resolver=resolver)
-
-    assert error.value.code == DNS_NO_ADDRESSES
-
-
-def test_validate_rejects_malformed_dns_answer_records():
-    class MalformedResolver:
-        def resolve(self, hostname, port):
-            return cast(tuple[ResolvedAddress, ...], ("93.184.216.34",))
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate("https://callback.example/hook", resolver=MalformedResolver())
-
-    assert error.value.code == INVALID_RESOLVED_ADDRESS
-
-
-def test_validate_propagates_resolver_security_errors_unchanged():
-    failure = HTTPSTransportError(DNS_NO_ADDRESSES, retryable=False)
-
-    with pytest.raises(HTTPSTransportError) as error:
-        validate("https://callback.example/hook", resolver=FakeResolver([("93.184.216.34",)], error=failure))
-
-    assert error.value is failure
-
-
-def test_validate_propagates_resolver_policy_errors_unchanged():
-    failure = HTTPSPolicyError(INVALID_RESOLVED_ADDRESS)
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate("https://callback.example/hook", resolver=FakeResolver([("93.184.216.34",)], error=failure))
-
-    assert error.value is failure
-
-
-def test_validate_maps_unexpected_resolver_errors_to_dns_resolution_failed():
-    resolver = FakeResolver([("93.184.216.34",)], error=RuntimeError("secret dns details"))
-
-    with pytest.raises(HTTPSTransportError) as error:
-        validate("https://callback.example/hook", resolver=resolver)
-
-    assert error.value.code == DNS_RESOLUTION_FAILED
-    assert error.value.details == {"exception_type": "RuntimeError"}
-    assert "secret" not in repr(error.value.details)
-    assert error.value.__cause__ is None
-
-
-def test_validate_preflight_does_not_replace_request_time_dns_validation(fake_http):
-    resolver = FakeResolver([("93.184.216.34",), ("93.184.216.35",)])
-    target = validate("https://callback.example/hook", resolver=resolver)
-    harness = make_client(resolver=resolver)
-
-    harness.client.request("GET", target)
-
-    assert resolver.calls == [("callback.example", 443), ("callback.example", 443)]
-    assert [str(call[0].address) for call in harness.connector.calls] == ["93.184.216.35"]
-
-
-@pytest.mark.parametrize(
-    ("address", "code"),
-    [
-        ("0.0.0.0", UNSAFE_ADDRESS),
-        ("10.0.0.1", UNSAFE_ADDRESS),
-        ("100.64.0.1", UNSAFE_ADDRESS),
-        ("127.0.0.1", UNSAFE_ADDRESS),
-        ("169.254.1.1", UNSAFE_ADDRESS),
-        ("169.254.169.254", METADATA_ADDRESS),
-        ("192.0.2.1", UNSAFE_ADDRESS),
-        ("192.0.0.9", UNSAFE_ADDRESS),
-        ("192.88.99.1", UNSAFE_ADDRESS),
-        ("192.168.1.1", UNSAFE_ADDRESS),
-        ("198.18.0.1", UNSAFE_ADDRESS),
-        ("198.51.100.1", UNSAFE_ADDRESS),
-        ("203.0.113.1", UNSAFE_ADDRESS),
-        ("224.0.0.1", UNSAFE_ADDRESS),
-        ("255.255.255.255", UNSAFE_ADDRESS),
-        ("::", UNSAFE_ADDRESS),
-        ("::1", UNSAFE_ADDRESS),
-        ("fc00::1", UNSAFE_ADDRESS),
-        ("fe80::1", UNSAFE_ADDRESS),
-        ("fec0::", UNSAFE_ADDRESS),
-        ("fec0::1", UNSAFE_ADDRESS),
-        ("feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", UNSAFE_ADDRESS),
-        ("2001:1::1", UNSAFE_ADDRESS),
-        ("2001:20::1", UNSAFE_ADDRESS),
-        ("2001:db8::1", UNSAFE_ADDRESS),
-        ("3fff::1", UNSAFE_ADDRESS),
-        ("ff02::1", UNSAFE_ADDRESS),
-        ("::ffff:8.8.8.8", IPV4_MAPPED_IPV6),
-        ("100.100.100.200", METADATA_ADDRESS),
-    ],
-)
-def test_validate_address_rejects_special_and_non_global_addresses(address, code):
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate_address(ResolvedAddress.from_ip(address))
-
-    assert error.value.code == code
-
-
-@pytest.mark.parametrize("address", ["8.8.8.8", "93.184.216.34", "2001:4860:4860::8888"])
-def test_validate_address_accepts_global_addresses(address):
-    resolved = ResolvedAddress.from_ip(address)
-
-    assert validate_address(resolved) == resolved
-
-
-def test_validate_address_rejects_every_ipv6_block_outside_global_unicast():
-    global_unicast = ipaddress.IPv6Network("2000::/3")
-    accepted = []
-    for block in range(1 << 10):
-        network = ipaddress.IPv6Network((block << 118, 10))
-        if network.subnet_of(global_unicast):
-            continue
-        for address in (network.network_address, network.network_address + 1, network.broadcast_address):
-            try:
-                validate_address(ResolvedAddress.from_ip(address))
-            except HTTPSPolicyError:
-                continue
-            accepted.append(str(address))
-
-    assert accepted == []
-
-
-def test_validate_address_rejects_malformed_resolver_record():
-    malformed = ResolvedAddress(family=socket.AF_INET6, address=ipaddress.ip_address("8.8.8.8"), port=443)
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate_address(malformed)
-
-    assert error.value.code == INVALID_RESOLVED_ADDRESS
-
-
-@pytest.mark.parametrize("port", [True, "443", None, 0, 65536])
-def test_validate_address_rejects_malformed_direct_port(port):
-    malformed = ResolvedAddress(family=socket.AF_INET, address=ipaddress.ip_address("8.8.8.8"), port=port)
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate_address(malformed)
-
-    assert error.value.code == INVALID_RESOLVED_ADDRESS
-
-
-def test_validate_resolved_addresses_rejects_mixed_public_and_private_answers():
-    answers = (ResolvedAddress.from_ip("93.184.216.34"), ResolvedAddress.from_ip("10.0.0.1"))
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate_resolved_addresses(answers)
-
-    assert error.value.code == MIXED_DNS_ANSWERS
-    assert error.value.details == {"answer_count": 2, "unsafe_answer_count": 1}
-
-
-def test_validate_resolved_addresses_rejects_all_unsafe_answers():
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate_resolved_addresses((ResolvedAddress.from_ip("10.0.0.1"),))
-
-    assert error.value.code == UNSAFE_ADDRESS
 
 
 def test_system_resolver_requests_uncached_a_and_aaaa_answers(monkeypatch):
@@ -749,7 +169,32 @@ def test_socket_connector_connects_to_numeric_validated_sockaddr(monkeypatch):
     assert created[0].connected_to == ("93.184.216.34", 8443)
 
 
-def test_socket_connector_rejects_a_peer_address_mismatch(monkeypatch):
+@pytest.mark.parametrize(
+    ("address", "peer", "details"),
+    [
+        (
+            ResolvedAddress.from_ip("93.184.216.34"),
+            ("93.184.216.35", 443),
+            {
+                "actual_address": "93.184.216.35",
+                "expected_address": "93.184.216.34",
+                "actual_port": 443,
+                "expected_port": 443,
+            },
+        ),
+        (
+            ResolvedAddress.from_ip("93.184.216.34", 8443),
+            ("93.184.216.34", 443),
+            {
+                "actual_address": "93.184.216.34",
+                "expected_address": "93.184.216.34",
+                "actual_port": 443,
+                "expected_port": 8443,
+            },
+        ),
+    ],
+)
+def test_socket_connector_rejects_peer_mismatch(monkeypatch, address, peer, details):
     created = []
 
     class RewritingSocket:
@@ -764,7 +209,48 @@ def test_socket_connector_rejects_a_peer_address_mismatch(monkeypatch):
             pass
 
         def getpeername(self):
-            return ("93.184.216.35", 443)
+            return peer
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(safe_https.socket, "socket", RewritingSocket)
+
+    with pytest.raises(HTTPSTransportError) as error:
+        SocketAddressConnector().connect(address, 2.5)
+
+    assert error.value.code == PEER_ADDRESS_MISMATCH
+    assert error.value.retryable is False
+    assert error.value.details == details
+    assert created[0].closed is True
+
+
+@pytest.mark.parametrize(
+    "peer",
+    [
+        ("93.184.216.34", "443"),
+        ("not-an-ip", 443),
+        ("93.184.216.34", 0),
+        ("93.184.216.34", True),
+        (),
+    ],
+)
+def test_socket_connector_rejects_invalid_connected_peer(monkeypatch, peer):
+    created = []
+
+    class RewritingSocket:
+        def __init__(self, *args):
+            self.closed = False
+            created.append(self)
+
+        def settimeout(self, timeout):
+            pass
+
+        def connect(self, sockaddr):
+            pass
+
+        def getpeername(self):
+            return peer
 
         def close(self):
             self.closed = True
@@ -774,49 +260,9 @@ def test_socket_connector_rejects_a_peer_address_mismatch(monkeypatch):
     with pytest.raises(HTTPSTransportError) as error:
         SocketAddressConnector().connect(ResolvedAddress.from_ip("93.184.216.34"), 2.5)
 
-    assert error.value.code == PEER_ADDRESS_MISMATCH
+    assert error.value.code == HTTP_IO_FAILED
     assert error.value.retryable is False
-    assert error.value.details == {
-        "actual_address": "93.184.216.35",
-        "expected_address": "93.184.216.34",
-        "actual_port": 443,
-        "expected_port": 443,
-    }
-    assert created[0].closed is True
-
-
-def test_socket_connector_rejects_a_peer_port_mismatch(monkeypatch):
-    created = []
-
-    class RewritingSocket:
-        def __init__(self, *args):
-            self.closed = False
-            created.append(self)
-
-        def settimeout(self, timeout):
-            pass
-
-        def connect(self, sockaddr):
-            pass
-
-        def getpeername(self):
-            return ("93.184.216.34", 443)
-
-        def close(self):
-            self.closed = True
-
-    monkeypatch.setattr(safe_https.socket, "socket", RewritingSocket)
-
-    with pytest.raises(HTTPSTransportError) as error:
-        SocketAddressConnector().connect(ResolvedAddress.from_ip("93.184.216.34", 8443), 2.5)
-
-    assert error.value.code == PEER_ADDRESS_MISMATCH
-    assert error.value.details == {
-        "actual_address": "93.184.216.34",
-        "expected_address": "93.184.216.34",
-        "actual_port": 443,
-        "expected_port": 8443,
-    }
+    assert error.value.details == {"reason": "invalid_connected_peer"}
     assert created[0].closed is True
 
 
@@ -1114,6 +560,47 @@ def test_safe_client_context_manager_closes_idle_connections(fake_http):
     assert harness.connector.sockets[0].closed is True
 
 
+def test_connection_pool_updates_real_socket_timeout_on_reuse(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(will_close=False),
+        FakeHTTPResponse(will_close=False),
+    ]
+    harness = make_client()
+    harness.client.request("GET", "https://callback.example/first")
+
+    pooled_connection = harness.client._connection_pool._idle_connections[("https", "callback.example", 443)][0]
+    pooled_connection.connection.sock = socket.socket()
+
+    harness.client.request("GET", "https://callback.example/second", timeout=2.5)
+
+    assert pooled_connection.connection.sock.gettimeout() == 2.5
+    harness.client.close()
+
+
+def test_connection_pool_closes_connections_without_sockets():
+    pool = safe_https._ConnectionPool()
+    connection = FakeHTTPConnection("callback.example", 443, 1.0)
+    pooled_connection = safe_https._PooledConnection(
+        origin=("https", "callback.example", 443),
+        address=ResolvedAddress.from_ip("93.184.216.34"),
+        connection=cast(http.client.HTTPConnection, connection),
+        last_used=0.0,
+    )
+
+    pool.release(pooled_connection)
+
+    assert connection.closed is True
+
+
+def test_safe_client_rejects_an_empty_connection_attempt_list():
+    harness = make_client()
+
+    with pytest.raises(HTTPSTransportError) as error:
+        harness.client._connect((), 1.0)
+
+    assert error.value.code == CONNECTION_FAILED
+
+
 def test_safe_client_returns_redirect_without_following_it(fake_http):
     fake_http.response = FakeHTTPResponse(
         status=307,
@@ -1137,12 +624,32 @@ def test_safe_client_follows_relative_redirect_when_enabled(fake_http):
     ]
     harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
 
-    response = harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+    response = harness.client.request(
+        "GET",
+        "https://callback.example/start",
+        redirect_policy=redirect_policy(),
+    )
 
     assert response.status_code == 200
     assert [request[1] for request in [connection.requests[0] for connection in fake_http.instances]] == ["/start", "/next"]
     assert harness.resolver.calls == [("callback.example", 443), ("callback.example", 443)]
     assert [str(call[0].address) for call in harness.connector.calls] == ["93.184.216.34", "93.184.216.35"]
+
+
+def test_safe_client_redirect_policy_controls_redirect_behavior(fake_http):
+    fake_http.responses = [
+        FakeHTTPResponse(status=302, reason="Found", headers=(("Location", "/next"),)),
+        FakeHTTPResponse(status=200, reason="OK", body=b"done"),
+    ]
+    harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
+
+    response = harness.client.get(
+        "https://callback.example/start",
+        redirect_policy=redirect_policy(),
+    )
+
+    assert response.status_code == 200
+    assert [request[1] for request in [connection.requests[0] for connection in fake_http.instances]] == ["/start", "/next"]
 
 
 def test_safe_client_follows_absolute_https_redirect_when_enabled(fake_http):
@@ -1152,17 +659,43 @@ def test_safe_client_follows_absolute_https_redirect_when_enabled(fake_http):
     ]
     harness = make_client()
 
-    response = harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+    response = harness.client.request(
+        "GET",
+        "https://callback.example/start",
+        redirect_policy=redirect_policy(),
+    )
 
     assert response.status_code == 200
     assert [request[1] for request in [connection.requests[0] for connection in fake_http.instances]] == ["/start", "/next"]
+
+
+def test_safe_client_convenience_post_matches_request_arguments(fake_http):
+    harness = make_client()
+
+    response = harness.client.post(
+        "https://callback.example/hook",
+        headers={"Content-Type": "application/json"},
+        body=b"payload",
+    )
+
+    assert response.status_code == 200
+    assert fake_http.instances[0].requests[0][0:4] == (
+        "POST",
+        "/hook",
+        b"payload",
+        {"Content-Type": "application/json", "Host": "callback.example"},
+    )
 
 
 def test_safe_client_does_not_follow_unsupported_redirect_status(fake_http):
     fake_http.response = FakeHTTPResponse(status=304, reason="Not Modified", headers=(("Location", "/next"),))
     harness = make_client()
 
-    response = harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+    response = harness.client.request(
+        "GET",
+        "https://callback.example/start",
+        redirect_policy=redirect_policy(),
+    )
 
     assert response.status_code == 304
     assert len(fake_http.instances) == 1
@@ -1192,7 +725,11 @@ def test_safe_client_ignores_conflicting_location_headers_when_redirects_disable
     )
     harness = make_client()
 
-    response = harness.client.request("GET", "https://callback.example/start", follow_redirects=False)
+    response = harness.client.request(
+        "GET",
+        "https://callback.example/start",
+        redirect_policy=redirect_policy(follow_redirects=False),
+    )
 
     assert response.status_code == 302
     assert response.headers == (("Location", "/next"), ("location", "/other"))
@@ -1207,7 +744,11 @@ def test_safe_client_ignores_conflicting_location_headers_for_unsupported_redire
     )
     harness = make_client()
 
-    response = harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+    response = harness.client.request(
+        "GET",
+        "https://callback.example/start",
+        redirect_policy=redirect_policy(),
+    )
 
     assert response.status_code == 304
     assert response.headers == (("Location", "/next"), ("location", "/other"))
@@ -1218,7 +759,11 @@ def test_safe_client_returns_supported_redirect_without_location(fake_http):
     fake_http.response = FakeHTTPResponse(status=302, reason="Found")
     harness = make_client()
 
-    response = harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+    response = harness.client.request(
+        "GET",
+        "https://callback.example/start",
+        redirect_policy=redirect_policy(),
+    )
 
     assert response.status_code == 302
     assert len(fake_http.instances) == 1
@@ -1233,7 +778,11 @@ def test_safe_client_rejects_conflicting_redirect_locations(fake_http):
     harness = make_client()
 
     with pytest.raises(HTTPSTransportError) as error:
-        harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+        harness.client.request(
+            "GET",
+            "https://callback.example/start",
+            redirect_policy=redirect_policy(),
+        )
 
     assert error.value.code == REDIRECT_LOCATION_INVALID
     assert error.value.category == "transport"
@@ -1256,7 +805,11 @@ def test_safe_client_rejects_unsafe_redirect_targets(fake_http, location, code):
     harness = make_client()
 
     with pytest.raises(HTTPSPolicyError) as error:
-        harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+        harness.client.request(
+            "GET",
+            "https://callback.example/start",
+            redirect_policy=redirect_policy(),
+        )
 
     assert error.value.code == code
     assert len(fake_http.instances) == 1
@@ -1272,8 +825,7 @@ def test_safe_client_revalidates_dns_and_address_policy_for_redirect_targets(fak
     response = harness.client.request(
         "GET",
         "https://callback.example/start",
-        follow_redirects=True,
-        allow_cross_origin_redirects=True,
+        redirect_policy=redirect_policy(allow_cross_origin_redirects=True),
     )
 
     assert response.status_code == 200
@@ -1291,8 +843,7 @@ def test_safe_client_rejects_mixed_dns_answers_for_redirect_targets(fake_http):
         harness.client.request(
             "GET",
             "https://callback.example/start",
-            follow_redirects=True,
-            allow_cross_origin_redirects=True,
+            redirect_policy=redirect_policy(allow_cross_origin_redirects=True),
         )
 
     assert error.value.code == MIXED_DNS_ANSWERS
@@ -1310,8 +861,7 @@ def test_safe_client_uses_redirect_hostname_for_tls_sni(fake_http):
     harness.client.request(
         "GET",
         "https://callback.example/start",
-        follow_redirects=True,
-        allow_cross_origin_redirects=True,
+        redirect_policy=redirect_policy(allow_cross_origin_redirects=True),
     )
 
     assert harness.tls_context.calls == [
@@ -1328,7 +878,11 @@ def test_safe_client_enforces_redirect_limit(fake_http):
     harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
 
     with pytest.raises(HTTPSTransportError) as error:
-        harness.client.request("GET", "https://callback.example/start", follow_redirects=True, max_redirects=1)
+        harness.client.request(
+            "GET",
+            "https://callback.example/start",
+            redirect_policy=redirect_policy(max_redirects=1),
+        )
 
     assert error.value.code == REDIRECT_LIMIT_EXCEEDED
     assert error.value.category == "transport"
@@ -1345,7 +899,11 @@ def test_safe_client_detects_redirect_loops(fake_http):
     harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
 
     with pytest.raises(HTTPSTransportError) as error:
-        harness.client.request("GET", "https://callback.example/start", follow_redirects=True, max_redirects=5)
+        harness.client.request(
+            "GET",
+            "https://callback.example/start",
+            redirect_policy=redirect_policy(max_redirects=5),
+        )
 
     assert error.value.code == REDIRECT_LOOP
     assert error.value.category == "transport"
@@ -1362,7 +920,11 @@ def test_safe_client_redirect_loop_details_do_not_leak_query_tokens(fake_http):
     harness = make_client((("93.184.216.34",), ("93.184.216.35",)))
 
     with pytest.raises(HTTPSTransportError) as error:
-        harness.client.request("GET", "https://callback.example/start?token=secret", follow_redirects=True, max_redirects=5)
+        harness.client.request(
+            "GET",
+            "https://callback.example/start?token=secret",
+            redirect_policy=redirect_policy(max_redirects=5),
+        )
 
     assert error.value.code == REDIRECT_LOOP
     assert error.value.details == {"reason": "redirect_target_revisited"}
@@ -1377,7 +939,12 @@ def test_safe_client_preserves_method_and_body_on_preserving_redirects(fake_http
     ]
     harness = make_client()
 
-    harness.client.request("PATCH", "https://callback.example/start", body=b"payload", follow_redirects=True)
+    harness.client.request(
+        "PATCH",
+        "https://callback.example/start",
+        body=b"payload",
+        redirect_policy=redirect_policy(),
+    )
 
     assert fake_http.instances[0].requests[0][0:3] == ("PATCH", "/start", b"payload")
     assert fake_http.instances[1].requests[0][0:3] == ("PATCH", "/next", b"payload")
@@ -1390,7 +957,12 @@ def test_safe_client_converts_303_post_to_get_and_drops_body(fake_http):
     ]
     harness = make_client()
 
-    harness.client.request("POST", "https://callback.example/start", body=b"payload", follow_redirects=True)
+    harness.client.request(
+        "POST",
+        "https://callback.example/start",
+        body=b"payload",
+        redirect_policy=redirect_policy(),
+    )
 
     assert fake_http.instances[1].requests[0][0:3] == ("GET", "/next", None)
 
@@ -1412,7 +984,7 @@ def test_safe_client_strips_body_framing_headers_when_redirect_drops_body(fake_h
             "Content-Type": "application/octet-stream",
         },
         body=b"payload",
-        follow_redirects=True,
+        redirect_policy=redirect_policy(),
     )
 
     redirected_headers = fake_http.instances[1].requests[0][3]
@@ -1429,7 +1001,11 @@ def test_safe_client_preserves_head_for_303(fake_http):
     ]
     harness = make_client()
 
-    harness.client.request("HEAD", "https://callback.example/start", follow_redirects=True)
+    harness.client.request(
+        "HEAD",
+        "https://callback.example/start",
+        redirect_policy=redirect_policy(),
+    )
 
     assert fake_http.instances[1].requests[0][0] == "HEAD"
 
@@ -1458,7 +1034,12 @@ def test_safe_client_applies_documented_301_302_method_rules(
     ]
     harness = make_client()
 
-    harness.client.request(method, "https://callback.example/start", body=body, follow_redirects=True)
+    harness.client.request(
+        method,
+        "https://callback.example/start",
+        body=body,
+        redirect_policy=redirect_policy(),
+    )
 
     assert fake_http.instances[1].requests[0][0:3] == (expected_method, "/next", expected_body)
 
@@ -1473,7 +1054,7 @@ def test_safe_client_preserves_headers_on_same_origin_redirect(fake_http):
     harness.client.request(
         "GET",
         "https://callback.example/start",
-        follow_redirects=True,
+        redirect_policy=redirect_policy(),
         headers={
             "Authorization": "Bearer token",
             "Proxy-Authorization": "Proxy secret",
@@ -1497,7 +1078,11 @@ def test_safe_client_rejects_cross_origin_redirects_by_default(fake_http):
     harness = make_client()
 
     with pytest.raises(HTTPSPolicyError) as error:
-        harness.client.request("GET", "https://callback.example/start", follow_redirects=True)
+        harness.client.request(
+            "GET",
+            "https://callback.example/start",
+            redirect_policy=redirect_policy(),
+        )
 
     assert error.value.code == CROSS_ORIGIN_REDIRECT
     assert error.value.category == "policy"
@@ -1515,8 +1100,7 @@ def test_safe_client_can_follow_cross_origin_redirects_when_enabled(fake_http):
     response = harness.client.request(
         "GET",
         "https://callback.example/start",
-        follow_redirects=True,
-        allow_cross_origin_redirects=True,
+        redirect_policy=redirect_policy(allow_cross_origin_redirects=True),
     )
 
     assert response.status_code == 200
@@ -1533,8 +1117,7 @@ def test_safe_client_strips_sensitive_headers_on_cross_origin_redirect(fake_http
     harness.client.request(
         "GET",
         "https://callback.example/start",
-        follow_redirects=True,
-        allow_cross_origin_redirects=True,
+        redirect_policy=redirect_policy(allow_cross_origin_redirects=True),
         headers={
             "Authorization": "Bearer token",
             "Proxy-Authorization": "Proxy secret",
@@ -1560,8 +1143,7 @@ def test_safe_client_rebuilds_host_header_for_redirect_target(fake_http):
     harness.client.request(
         "GET",
         "https://callback.example/start",
-        follow_redirects=True,
-        allow_cross_origin_redirects=True,
+        redirect_policy=redirect_policy(allow_cross_origin_redirects=True),
     )
 
     assert fake_http.instances[0].requests[0][3]["Host"] == "callback.example"
@@ -1573,7 +1155,12 @@ def test_safe_client_applies_response_size_limits_to_redirect_responses(fake_htt
     harness = make_client()
 
     with pytest.raises(HTTPSTransportError) as error:
-        harness.client.request("GET", "https://callback.example/start", follow_redirects=True, max_response_bytes=5)
+        harness.client.request(
+            "GET",
+            "https://callback.example/start",
+            max_response_bytes=5,
+            redirect_policy=redirect_policy(),
+        )
 
     assert error.value.code == RESPONSE_TOO_LARGE
     assert len(fake_http.instances) == 1
@@ -1587,7 +1174,12 @@ def test_safe_client_applies_response_size_limits_to_final_redirected_response(f
     harness = make_client()
 
     with pytest.raises(HTTPSTransportError) as error:
-        harness.client.request("GET", "https://callback.example/start", follow_redirects=True, max_response_bytes=5)
+        harness.client.request(
+            "GET",
+            "https://callback.example/start",
+            max_response_bytes=5,
+            redirect_policy=redirect_policy(),
+        )
 
     assert error.value.code == RESPONSE_TOO_LARGE
     assert len(fake_http.instances) == 2
@@ -1597,7 +1189,12 @@ def test_safe_client_returns_non_redirect_responses_unchanged_with_redirects_ena
     fake_http.response = FakeHTTPResponse(status=201, reason="Created", headers=(("X-Test", "a"),), body=b"created")
     harness = make_client()
 
-    response = harness.client.request("POST", "https://callback.example/hook", body=b"payload", follow_redirects=True)
+    response = harness.client.request(
+        "POST",
+        "https://callback.example/hook",
+        body=b"payload",
+        redirect_policy=redirect_policy(),
+    )
 
     assert response.status_code == 201
     assert response.reason == "Created"
@@ -1685,358 +1282,6 @@ def test_safe_client_maps_http_failures_without_secret_leakage(fake_http, reques
     assert fake_http.instances[0].closed is True
 
 
-MAX_LENGTH_HOSTNAME = ".".join(["a" * 63] * 3 + ["a" * 61])
-
-
-@pytest.mark.parametrize(
-    ("address", "details"),
-    [
-        ("10.0.0.1", {"address": "10.0.0.1", "reason": "special_use"}),
-        ("::1", {"address": "::1", "reason": "special_use"}),
-        ("fec0::1", {"address": "fec0::1", "reason": "special_use"}),
-        ("2001::1", {"address": "2001::1", "reason": "private"}),
-        ("4000::1", {"address": "4000::1", "reason": "reserved"}),
-        ("169.254.169.254", {"address": "169.254.169.254"}),
-        ("fd00:ec2::254", {"address": "fd00:ec2::254"}),
-        ("192.0.0.192", {"address": "192.0.0.192"}),
-        ("::ffff:8.8.8.8", {"address": "::ffff:8.8.8.8"}),
-    ],
-)
-def test_validate_address_reports_only_safe_structured_details(address, details):
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate_address(ResolvedAddress.from_ip(address))
-
-    assert error.value.details == details
-
-
-@pytest.mark.parametrize(
-    ("family", "address", "port", "reason"),
-    [
-        (socket.AF_UNIX, "8.8.8.8", 443, "unsupported_family"),
-        (socket.AF_INET, "2001:4860:4860::8888", 443, "family_mismatch"),
-        (socket.AF_INET6, "8.8.8.8", 443, "family_mismatch"),
-        (socket.AF_INET, "8.8.8.8", 0, "invalid_port"),
-    ],
-)
-def test_validate_address_reports_malformed_record_reason(family, address, port, reason):
-    malformed = ResolvedAddress(family=family, address=ipaddress.ip_address(address), port=port)
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate_address(malformed)
-
-    assert error.value.code == INVALID_RESOLVED_ADDRESS
-    assert error.value.details == {"reason": reason}
-
-
-def test_validate_address_rejects_scoped_ipv6_record():
-    scoped = ResolvedAddress(family=socket.AF_INET6, address=ipaddress.ip_address("2001:4860:4860::8888"), port=443, scope_id=3)
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate_address(scoped)
-
-    assert error.value.code == UNSAFE_ADDRESS
-    assert error.value.details == {"address": "2001:4860:4860::8888", "reason": "scoped_address"}
-
-
-@pytest.mark.parametrize(
-    ("arguments", "code"),
-    [
-        ({"address": "fe80::1%eth0"}, INVALID_RESOLVED_ADDRESS),
-        ({"address": "not-an-ip"}, INVALID_RESOLVED_ADDRESS),
-        ({"address": ipaddress.ip_address("fe80::1%1")}, INVALID_RESOLVED_ADDRESS),
-        ({"address": "2001:4860:4860::8888", "scope_id": -1}, INVALID_RESOLVED_ADDRESS),
-        ({"address": "2001:4860:4860::8888", "scope_id": True}, INVALID_RESOLVED_ADDRESS),
-        ({"address": "8.8.8.8", "port": 70000}, INVALID_PORT),
-    ],
-)
-def test_resolved_address_from_ip_rejects_malformed_input(arguments, code):
-    with pytest.raises(HTTPSPolicyError) as error:
-        ResolvedAddress.from_ip(**arguments)
-
-    assert error.value.code == code
-
-
-def test_resolved_address_sockaddr_is_family_specific():
-    assert ResolvedAddress.from_ip("93.184.216.34", 8443).sockaddr == ("93.184.216.34", 8443)
-    assert ResolvedAddress.from_ip("2001:4860:4860::8888", 8443, 2).sockaddr == ("2001:4860:4860::8888", 8443, 0, 2)
-
-
-@pytest.mark.parametrize(("family", "port"), [(socket.AF_UNIX, 443), (socket.AF_INET, 0)])
-def test_resolved_address_sockaddr_rejects_malformed_record(family, port):
-    malformed = ResolvedAddress(family=family, address=ipaddress.ip_address("8.8.8.8"), port=port)
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        malformed.sockaddr
-
-    assert error.value.code == INVALID_RESOLVED_ADDRESS
-
-
-def test_validate_resolved_addresses_rejects_empty_answers():
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate_resolved_addresses(())
-
-    assert error.value.code == NO_ADDRESSES
-
-
-def test_validate_resolved_addresses_rejects_non_address_answers():
-    with pytest.raises(HTTPSPolicyError) as error:
-        validate_resolved_addresses(cast(tuple[ResolvedAddress, ...], ("8.8.8.8",)))
-
-    assert error.value.code == INVALID_RESOLVED_ADDRESS
-
-
-@pytest.mark.parametrize(
-    ("url", "code"),
-    [
-        ("", INVALID_URL),
-        (None, INVALID_URL),
-        ("https://", INVALID_URL),
-        ("https:///hook", INVALID_URL),
-        ("https://[2001:4860:4860::8888]x/", INVALID_URL),
-        ("https://[2001:4860:4860::8888]:/", INVALID_PORT),
-        ("https://example.com:/hook", INVALID_PORT),
-        ("https://example.com:\u0661\u0662\u0663/hook", INVALID_PORT),
-        ("https://a:b:c/", INVALID_HOST),
-        ("https://1.2.3/", INVALID_HOST),
-        ("https://8.8.8.8.8/", INVALID_HOST),
-        ("https://999.999.999.999/", INVALID_HOST),
-        (f"https://{'a' * 64}.example/", INVALID_HOST),
-        (f"https://{MAX_LENGTH_HOSTNAME}a/", INVALID_HOST),
-        ("https://127.0.0.1/", UNSAFE_ADDRESS),
-        ("https://[::1]/", UNSAFE_ADDRESS),
-        ("https://example.com/\u00fc", AMBIGUOUS_ENCODING),
-        ("https://example.com/a?\u00e9=1", AMBIGUOUS_ENCODING),
-        ("https://example.com/a?b=%zz", AMBIGUOUS_ENCODING),
-        ("https://example.com/%7f", AMBIGUOUS_ENCODING),
-        ("https://ex%41mple.com/", AMBIGUOUS_ENCODING),
-        ("https://[fe80::1%25eth0]/", AMBIGUOUS_ENCODING),
-        ("https://exa\tmple.com/", AMBIGUOUS_ENCODING),
-        ("https://example.com/a\x7fb", AMBIGUOUS_ENCODING),
-    ],
-)
-def test_parse_https_url_rejects_additional_unsafe_inputs(url, code):
-    with pytest.raises(HTTPSPolicyError) as error:
-        parse_https_url(cast(str, url))
-
-    assert error.value.code == code
-    assert error.value.category == "policy"
-
-
-@pytest.mark.parametrize(
-    ("url", "expected"),
-    [
-        ("HTTPS://Example.com", ("example.com", 443, "/", "", False)),
-        ("https://example.com?x=1", ("example.com", 443, "/", "x=1", False)),
-        ("https://example.com:1/a", ("example.com", 1, "/a", "", True)),
-        ("https://example.com:65535/a", ("example.com", 65535, "/a", "", True)),
-        ("https://example.com/%41", ("example.com", 443, "/%41", "", False)),
-        ("https://8.8.8.8/hook", ("8.8.8.8", 443, "/hook", "", False)),
-        ("https://[2001:4860:4860::8888]:8443/hook", ("2001:4860:4860::8888", 8443, "/hook", "", True)),
-        (f"https://{MAX_LENGTH_HOSTNAME}/", (MAX_LENGTH_HOSTNAME, 443, "/", "", False)),
-    ],
-)
-def test_parse_https_url_accepts_and_normalizes_valid_urls(url, expected):
-    target = parse_https_url(url)
-
-    assert (target.hostname, target.port, target.path, target.query, target.explicit_port) == expected
-
-
-@pytest.mark.parametrize(
-    ("changes", "code"),
-    [
-        ({"hostname": 123}, INVALID_URL),
-        ({"hostname": "\u00e9xample.com"}, AMBIGUOUS_ENCODING),
-        ({"hostname": "exa\x01mple.com"}, AMBIGUOUS_ENCODING),
-        ({"hostname": "exa_mple.com"}, INVALID_HOST),
-        ({"hostname": "8.8.8.8"}, INVALID_HOST),
-        ({"hostname": "2001:4860:4860::8888"}, INVALID_HOST),
-        ({"ip_address": ipaddress.ip_address("8.8.8.8")}, INVALID_HOST),
-        ({"hostname": "10.0.0.1", "ip_address": ipaddress.ip_address("10.0.0.1")}, UNSAFE_ADDRESS),
-        ({"port": True}, INVALID_URL),
-        ({"port": 0}, INVALID_PORT),
-        ({"port": 65536}, INVALID_PORT),
-        ({"port": 8443, "explicit_port": False}, INVALID_URL),
-        ({"explicit_port": 1}, INVALID_URL),
-        ({"path": "hook"}, INVALID_URL),
-        ({"path": "/a?b"}, INVALID_URL),
-        ({"path": "/a#b"}, INVALID_URL),
-        ({"query": "a#b"}, INVALID_URL),
-        ({"path": "/%zz"}, AMBIGUOUS_ENCODING),
-        ({"query": "%0a"}, AMBIGUOUS_ENCODING),
-        ({"path": "/\u00e9"}, AMBIGUOUS_ENCODING),
-    ],
-)
-def test_safe_client_revalidates_prebuilt_request_targets(fake_http, changes, code):
-    target = dataclasses.replace(parse_https_url("https://callback.example/hook"), **changes)
-    harness = make_client()
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        harness.client.request("GET", target)
-
-    assert error.value.code == code
-    assert harness.resolver.calls == []
-    assert harness.connector.calls == []
-
-
-def test_safe_client_rejects_non_target_objects(fake_http):
-    harness = make_client()
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        harness.client.request("GET", cast(str, 12345))
-
-    assert error.value.code == INVALID_URL
-    assert harness.resolver.calls == []
-    assert harness.connector.calls == []
-
-
-@pytest.mark.parametrize(
-    ("url", "sockaddr", "host_header"),
-    [
-        ("https://8.8.8.8/hook", ("8.8.8.8", 443), "8.8.8.8"),
-        (
-            "https://[2001:4860:4860::8888]:8443/hook",
-            ("2001:4860:4860::8888", 8443, 0, 0),
-            "[2001:4860:4860::8888]:8443",
-        ),
-    ],
-)
-def test_safe_client_connects_to_ip_literals_without_dns(fake_http, url, sockaddr, host_header):
-    harness = make_client()
-    target = parse_https_url(url)
-
-    harness.client.request("GET", target)
-
-    assert harness.resolver.calls == []
-    assert harness.connector.calls[0][0].sockaddr == sockaddr
-    assert harness.tls_context.calls == [(harness.connector.sockets[0], target.hostname)]
-    assert fake_http.instances[0].requests[0][3]["Host"] == host_header
-
-
-@pytest.mark.parametrize(
-    ("arguments", "code"),
-    [
-        ({"method": ""}, INVALID_METHOD),
-        ({"method": "POST\n"}, INVALID_METHOD),
-        ({"method": 5}, INVALID_METHOD),
-        ({"body": 123}, INVALID_BODY),
-        ({"headers": [("X-Test", "1")]}, INVALID_HEADER),
-        ({"headers": {"X-Test": "1", "x-test": "2"}}, INVALID_HEADER),
-        ({"headers": {"": "1"}}, INVALID_HEADER),
-        ({"headers": {"X-Test": 1}}, INVALID_HEADER),
-        ({"headers": {"X-Test": "bad\nvalue"}}, INVALID_HEADER),
-        ({"headers": {"X-Test": "bad\rvalue"}}, INVALID_HEADER),
-        ({"headers": {"X-Test": "bad\x00value"}}, INVALID_HEADER),
-        ({"headers": {"X-Test": "bad\x1fvalue"}}, INVALID_HEADER),
-        ({"headers": {"X-Test": "bad\x7fvalue"}}, INVALID_HEADER),
-        ({"headers": {"X-Test\r": "1"}}, INVALID_HEADER),
-        ({"headers": {"X-Test\n": "1"}}, INVALID_HEADER),
-        ({"headers": {"X-Test\x00": "1"}}, INVALID_HEADER),
-        ({"headers": {"X-\tTest": "1"}}, INVALID_HEADER),
-        ({"headers": {"X-Test\x7f": "1"}}, INVALID_HEADER),
-        ({"headers": {"Host": "10.0.0.1"}}, HOST_HEADER_NOT_ALLOWED),
-        ({"headers": {"host": "10.0.0.1"}}, HOST_HEADER_NOT_ALLOWED),
-        ({"timeout": 0}, INVALID_TIMEOUT),
-        ({"timeout": True}, INVALID_TIMEOUT),
-        ({"timeout": float("nan")}, INVALID_TIMEOUT),
-        ({"timeout": float("inf")}, INVALID_TIMEOUT),
-        ({"timeout": -1}, INVALID_TIMEOUT),
-        ({"timeout": "5"}, INVALID_TIMEOUT),
-        ({"timeout": None}, INVALID_TIMEOUT),
-        ({"max_response_bytes": 0}, INVALID_MAX_RESPONSE_BYTES),
-        ({"max_response_bytes": -1}, INVALID_MAX_RESPONSE_BYTES),
-        ({"max_response_bytes": True}, INVALID_MAX_RESPONSE_BYTES),
-        ({"max_response_bytes": 1.5}, INVALID_MAX_RESPONSE_BYTES),
-        ({"max_response_bytes": "5"}, INVALID_MAX_RESPONSE_BYTES),
-        ({"max_response_bytes": None}, INVALID_MAX_RESPONSE_BYTES),
-        ({"follow_redirects": 1}, INVALID_FOLLOW_REDIRECTS),
-        ({"follow_redirects": "true"}, INVALID_FOLLOW_REDIRECTS),
-        ({"allow_cross_origin_redirects": 1}, INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS),
-        ({"allow_cross_origin_redirects": "true"}, INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS),
-        ({"max_redirects": -1}, INVALID_MAX_REDIRECTS),
-        ({"max_redirects": True}, INVALID_MAX_REDIRECTS),
-        ({"max_redirects": 1.5}, INVALID_MAX_REDIRECTS),
-        ({"max_redirects": "5"}, INVALID_MAX_REDIRECTS),
-        ({"max_redirects": None}, INVALID_MAX_REDIRECTS),
-    ],
-)
-def test_safe_client_rejects_invalid_request_arguments_before_network(fake_http, arguments, code):
-    harness = make_client()
-    request_arguments = {"method": "POST", "target": "https://callback.example/hook", **arguments}
-
-    with pytest.raises(HTTPSPolicyError) as error:
-        harness.client.request(**request_arguments)
-
-    assert error.value.code == code
-    assert harness.resolver.calls == []
-    assert harness.connector.calls == []
-
-
-@pytest.mark.parametrize(
-    ("body", "expected"),
-    [
-        (None, None),
-        ("pay\u00e9", "pay\u00e9".encode("utf-8")),
-        (b"abc", b"abc"),
-        (bytearray(b"abc"), b"abc"),
-        (memoryview(b"abc"), b"abc"),
-    ],
-)
-def test_safe_client_normalizes_body_to_bytes(fake_http, body, expected):
-    harness = make_client()
-
-    harness.client.request("POST", "https://callback.example/hook", body=body)
-
-    assert fake_http.instances[0].requests[0][2] == expected
-
-
-def test_safe_client_allows_horizontal_tab_in_header_values(fake_http):
-    harness = make_client()
-
-    harness.client.request("POST", "https://callback.example/hook", headers={"X-Test": "a\tb"})
-
-    assert fake_http.instances[0].requests[0][3]["X-Test"] == "a\tb"
-
-
-class WireSocket:
-    """Records the bytes written by the real http.client and answers with an empty 200 response."""
-
-    def __init__(self):
-        self.sent = b""
-        self.closed = False
-
-    def sendall(self, data):
-        self.sent += bytes(data)
-
-    def makefile(self, mode):
-        return io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-
-    def close(self):
-        self.closed = True
-
-
-class WireConnector:
-    def __init__(self):
-        self.sockets = []
-
-    def connect(self, address, timeout):
-        self.sockets.append(WireSocket())
-        return self.sockets[-1]
-
-
-def make_wire_client():
-    connector = WireConnector()
-    client = SafeHTTPSClient(
-        resolver=FakeResolver([("93.184.216.34",)]),
-        connector=connector,
-        ssl_context=cast(ssl.SSLContext, FakeTLSContext()),
-    )
-    return client, connector
-
-
-ALL_HEADER_NAME_CHARACTERS = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-ALL_HEADER_VALUE_CHARACTERS = "".join(chr(code) for code in range(0x21, 0x7F)) + " \t" + "end"
-
-
 @pytest.mark.parametrize(
     ("name", "value"),
     [
@@ -2120,18 +1365,6 @@ def test_safe_client_rejects_non_ascii_header_values_before_network(value):
 
     assert error.value.code == INVALID_HEADER
     assert connector.sockets == []
-
-
-def make_real_response(raw):
-    stream = io.BytesIO(raw)
-
-    class RawSocket:
-        def makefile(self, mode):
-            return stream
-
-    response = http.client.HTTPResponse(cast(socket.socket, RawSocket()))
-    response.begin()
-    return response, stream
 
 
 def test_safe_client_returns_response_body_at_the_limit(fake_http):

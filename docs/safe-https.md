@@ -7,7 +7,13 @@ The safe HTTPS API in `notifications-utils` is framework-neutral and is intended
 Import the shared policy and transport directly from `notifications_utils.safe_https`:
 
 ```python
-from notifications_utils.safe_https import SafeHTTPSClient, parse_https_url, validate
+from notifications_utils.safe_https import (
+    HTTPMethod,
+    HTTPSRedirectPolicy,
+    SafeHTTPSClient,
+    parse_https_url,
+    validate,
+)
 
 target = parse_https_url(endpoint_url)
 preflight = validate(endpoint_url)
@@ -15,7 +21,7 @@ response = SafeHTTPSClient(
     revalidate_dns_on_reuse=False,
     max_connection_attempts=4,
 ).request(
-    "POST",
+    HTTPMethod.POST,
     target,
     headers={"Content-Type": "application/json"},
     body=payload,
@@ -26,8 +32,27 @@ response = SafeHTTPSClient(
 redirected = SafeHTTPSClient().request(
     "GET",
     "https://third-party.example/start",
-    follow_redirects=True,
-    max_redirects=5,
+    redirect_policy=HTTPSRedirectPolicy(
+        follow_redirects=True,
+        max_redirects=5,
+    ),
+)
+
+# Method-specific helpers are also available.
+created = SafeHTTPSClient().post(
+    target,
+    headers={"Content-Type": "application/json"},
+    body=payload,
+)
+
+# Redirect policy can be grouped into one object.
+response = SafeHTTPSClient().get(
+    "https://third-party.example/start",
+    redirect_policy=HTTPSRedirectPolicy(
+        follow_redirects=True,
+        max_redirects=5,
+        allow_cross_origin_redirects=False,
+    ),
 )
 ```
 
@@ -35,8 +60,12 @@ The main entry points are:
 
 - `parse_https_url(url) -> HTTPSRequestTarget`: pure HTTPS parsing and target normalization.
 - `validate(url, resolver=None, allowed_hosts=None) -> HTTPSRequestTarget`: the same preflight validation with an optional exact host allowlist.
+- `validate_target(target, allowed_hosts=None) -> HTTPSRequestTarget`: policy-check an existing `HTTPSRequestTarget` object.
 - `validate_address(address)` and `validate_resolved_addresses(addresses)`: pure address policy checks.
-- `SafeHTTPSClient(...).request(method, target, headers, body, timeout, max_response_bytes, follow_redirects, max_redirects, allow_cross_origin_redirects) -> HTTPSResponse`: one safe HTTPS exchange with optional bounded redirects.
+- `HTTPMethod`: optional helper enum for common request methods (`GET`, `POST`, `PUT`, `PATCH`, etc.).
+- `HTTPSRedirectPolicy`: optional helper dataclass for redirect settings.
+- `SafeHTTPSClient(...).request(method, target, headers, body, timeout, max_response_bytes, redirect_policy) -> HTTPSResponse`: one safe HTTPS exchange with optional bounded redirects. `method` accepts either an `HTTPMethod` value or a valid method token string.
+- `SafeHTTPSClient.get/post/put/patch/delete/head/options(...)`: convenience wrappers around `request`.
 - `SafeHTTPSClient.close()`: close the client's idle keep-alive connections; the client also supports context-manager cleanup.
 - `HTTPSResponse`: status code, reason, response headers, and fully read, size-bounded response body.
 - `AddressResolver` and `AddressConnector`: injectable resolver and numeric-socket seams for tests.
@@ -85,11 +114,11 @@ TLS uses certificate verification and hostname checking with the existing `certi
 - The HTTP `Host` header.
 - The logical hostname passed to the HTTP exchange.
 
-Redirects are disabled by default. A 3xx response is returned to the caller unless `follow_redirects=True`.
+Redirects are disabled by default. A 3xx response is returned to the caller unless `redirect_policy=HTTPSRedirectPolicy(follow_redirects=True)`.
 
-When enabled, redirects are followed only for `301`, `302`, `303`, `307`, and `308`. The redirect limit is bounded by `max_redirects` (default `5`). Relative and absolute `Location` values are supported. Each redirect hop repeats the same URL and host-policy checks. A new connection resolves DNS immediately before connection selection and validates every resolver answer. With the default `revalidate_dns_on_reuse=False`, a matching same-origin idle connection may be reused without a fresh DNS lookup; `True` requires current resolver answers before reuse.
+When enabled, redirects are followed only for `301`, `302`, `303`, `307`, and `308`. The redirect limit is bounded by `HTTPSRedirectPolicy.max_redirects` (default `5`). Relative and absolute `Location` values are supported. Each redirect hop repeats the same URL and host-policy checks. A new connection resolves DNS immediately before connection selection and validates every resolver answer. With the default `revalidate_dns_on_reuse=False`, a matching same-origin idle connection may be reused without a fresh DNS lookup; `True` requires current resolver answers before reuse.
 
-Cross-origin redirects are blocked unless `allow_cross_origin_redirects=True`. If cross-origin redirects are allowed, `Authorization`, `Proxy-Authorization`, and `Cookie` headers are stripped before the cross-origin hop, and `Host` is always rebuilt from the validated redirect target.
+Cross-origin redirects are blocked unless `HTTPSRedirectPolicy.allow_cross_origin_redirects=True`. If cross-origin redirects are allowed, `Authorization`, `Proxy-Authorization`, and `Cookie` headers are stripped before the cross-origin hop, and `Host` is always rebuilt from the validated redirect target.
 
 Allowing redirects to arbitrary destinations can still expose application data. Only opt in when the redirect chain and remote trust boundary are acceptable for your integration.
 
@@ -136,7 +165,7 @@ Every `HTTPSSecurityError` exposes:
 
 `HTTPSPolicyError` failures are permanent and have `retryable == False`. Policy identifiers are:
 
-`invalid_url`, `unsupported_scheme`, `userinfo_not_allowed`, `fragment_not_allowed`, `ambiguous_encoding`, `invalid_host`, `non_ascii_hostname`, `invalid_port`, `invalid_resolved_address`, `no_addresses`, `unsafe_address`, `metadata_address`, `ipv4_mapped_ipv6`, `mixed_dns_answers`, `invalid_method`, `invalid_header`, `host_header_not_allowed`, `invalid_body`, `invalid_timeout`, `invalid_max_response_bytes`, `invalid_follow_redirects`, `invalid_max_redirects`, `invalid_allow_cross_origin_redirects`, `invalid_revalidate_dns_on_reuse`, `invalid_max_connection_attempts`, `invalid_allowed_hosts`, `url_too_long`, `host_not_allowed`, `cross_origin_redirect`, and `insecure_tls_context`.
+`invalid_url`, `unsupported_scheme`, `userinfo_not_allowed`, `fragment_not_allowed`, `ambiguous_encoding`, `invalid_host`, `non_ascii_hostname`, `invalid_port`, `invalid_resolved_address`, `no_addresses`, `unsafe_address`, `metadata_address`, `ipv4_mapped_ipv6`, `mixed_dns_answers`, `invalid_method`, `invalid_header`, `host_header_not_allowed`, `invalid_body`, `invalid_timeout`, `invalid_max_response_bytes`, `invalid_follow_redirects`, `invalid_max_redirects`, `invalid_allow_cross_origin_redirects`, `invalid_redirect_policy`, `invalid_revalidate_dns_on_reuse`, `invalid_max_connection_attempts`, `invalid_allowed_hosts`, `url_too_long`, `host_not_allowed`, `cross_origin_redirect`, and `insecure_tls_context`.
 
 `HTTPSTransportError` identifiers are `dns_resolution_failed`, `dns_no_addresses`, `connection_failed`, `connection_timeout`, `tls_certificate_failed`, `tls_failed`, `http_io_failed`, `http_timeout`, `http_protocol_failed`, `response_too_large`, `peer_address_mismatch`, `redirect_limit_exceeded`, `redirect_loop`, and `redirect_location_invalid`. DNS, connection, timeout, I/O, and handshake failures are retryable by default. Certificate verification failures, peer mismatches, oversized responses, and redirect-loop/limit failures are transport failures but are marked non-retryable. A response status code, including a 3xx or 5xx status, is not itself a transport exception.
 

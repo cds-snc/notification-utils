@@ -1,37 +1,42 @@
 """Secure, policy-enforced HTTPS requests for caller-controlled destinations.
 
 The public functional API consists of :func:`parse_https_url`,
-:func:`validate`, :func:`validate_address`, and
+:func:`validate`, :func:`validate_target`, :func:`validate_address`, and
 :func:`validate_resolved_addresses`. Use ``parse_https_url`` to validate and
 normalize an HTTPS URL without resolving hostnames; IP literals are still
 checked against address policy. Use ``validate`` for point-in-time preflight
 checks that parse and normalize the URL, resolve hostname targets, and
 validate every current resolver answer without opening a socket or making an
-HTTP request. Use the address validation functions when resolving or
-inspecting numeric socket addresses independently of a request.
+HTTP request. Use ``validate_target`` to re-check a prebuilt
+:class:`HTTPSRequestTarget` without DNS or transport I/O. Use the address
+validation functions when resolving or inspecting numeric socket addresses
+independently of a request.
 
 For a complete HTTPS exchange, construct :class:`SafeHTTPSClient` and call
-``request`` with either the original URL or an :class:`HTTPSRequestTarget`.
-The client resolves hostnames before opening a connection, validates every
-resolved address, and either reuses an idle connection pinned to its original
-validated address or connects directly to a validated numeric address before
-verifying TLS. By default, pooled connections are reused without a fresh DNS
-lookup; set ``revalidate_dns_on_reuse=True`` when each request must revalidate
-the current resolver answers. It returns an :class:`HTTPSResponse`. The
-default :class:`SystemAddressResolver` and :class:`SocketAddressConnector` can
-be replaced with implementations of :class:`AddressResolver` and
+``request`` (or convenience methods like ``get`` and ``post``) with either the
+original URL or an :class:`HTTPSRequestTarget`. Request methods may be provided
+as strings or :class:`HTTPMethod` values. Redirect behavior can be configured
+with scalar arguments or :class:`HTTPSRedirectPolicy`. The client resolves
+hostnames before opening a connection, validates every resolved address, and
+either reuses an idle connection pinned to its original validated address or
+connects directly to a validated numeric address before verifying TLS. By
+default, pooled connections are reused without a fresh DNS lookup; set
+``revalidate_dns_on_reuse=True`` when each request must revalidate the current
+resolver answers. It returns an :class:`HTTPSResponse`. The default
+:class:`SystemAddressResolver` and :class:`SocketAddressConnector` can be
+replaced with implementations of :class:`AddressResolver` and
 :class:`AddressConnector` for tests.
 
 Redirects are disabled by default and 3xx responses are returned unchanged.
-Set ``follow_redirects=True`` to enable bounded redirect handling for
-``301``, ``302``, ``303``, ``307``, and ``308`` responses. Relative and
-absolute ``Location`` values are supported. Each redirect hop is parsed as a
-fresh HTTPS target and policy-validated. A new connection is resolved,
-address-validated, connected, and TLS-validated; a matching pooled connection
-may be reused without a new DNS lookup. Redirect loops and excessive redirect
-chains are rejected. Cross-origin redirects are blocked by default and require
-explicit opt-in; when allowed, sensitive headers are stripped before the
-cross-origin hop.
+Set ``redirect_policy=HTTPSRedirectPolicy(follow_redirects=True)`` to enable
+bounded redirect handling for ``301``, ``302``, ``303``, ``307``, and ``308``
+responses. Relative and absolute ``Location`` values are supported. Each
+redirect hop is parsed as a fresh HTTPS target and policy-validated. A new
+connection is resolved, address-validated, connected, and TLS-validated; a
+matching pooled connection may be reused without a new DNS lookup. Redirect
+loops and excessive redirect chains are rejected. Cross-origin redirects are
+blocked by default and require explicit opt-in; when allowed, sensitive
+headers are stripped before the cross-origin hop.
 
 Policy violations raise :class:`HTTPSPolicyError`; DNS, connection, TLS, and
 HTTP failures raise :class:`HTTPSTransportError`. Both expose a stable
@@ -50,8 +55,9 @@ import socket
 import ssl
 import time
 from dataclasses import dataclass
+from enum import Enum
 from types import MappingProxyType
-from typing import Iterable, Mapping, Protocol, TypeAlias
+from typing import Callable, Iterable, Mapping, Protocol, TypeAlias
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import certifi
@@ -93,6 +99,7 @@ INVALID_MAX_RESPONSE_BYTES = "invalid_max_response_bytes"
 INVALID_FOLLOW_REDIRECTS = "invalid_follow_redirects"
 INVALID_MAX_REDIRECTS = "invalid_max_redirects"
 INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS = "invalid_allow_cross_origin_redirects"
+INVALID_REDIRECT_POLICY = "invalid_redirect_policy"
 INVALID_REVALIDATE_DNS_ON_REUSE = "invalid_revalidate_dns_on_reuse"
 INVALID_MAX_CONNECTION_ATTEMPTS = "invalid_max_connection_attempts"
 URL_TOO_LONG = "url_too_long"
@@ -124,6 +131,15 @@ _SENSITIVE_CROSS_ORIGIN_HEADERS = frozenset({"authorization", "proxy-authorizati
 _BODY_FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
 _UNSUPPORTED_FAMILY = "unsupported_family"
 _FAMILY_MISMATCH = "family_mismatch"
+_SCOPED_ADDRESS = "scoped_address"
+_SPECIAL_USE_ADDRESS = "special_use"
+_MULTICAST_ADDRESS = "multicast"
+_LOOPBACK_ADDRESS = "loopback"
+_LINK_LOCAL_ADDRESS = "link_local"
+_UNSPECIFIED_ADDRESS = "unspecified"
+_RESERVED_ADDRESS = "reserved"
+_PRIVATE_ADDRESS = "private"
+_INVALID_CONNECTED_PEER_REASON = "invalid_connected_peer"
 _MALFORMED_RECORD_REASONS = frozenset({_UNSUPPORTED_FAMILY, _FAMILY_MISMATCH, INVALID_PORT})
 _METADATA_NETWORKS: tuple[_IPNetwork, ...] = (
     ipaddress.ip_network("100.100.100.200/32"),
@@ -294,6 +310,29 @@ class HTTPSRequestTarget:
         return f"{host}:{self.port}" if self.explicit_port else host
 
 
+class HTTPMethod(str, Enum):
+    """Common HTTP methods accepted by :class:`SafeHTTPSClient`."""
+
+    CONNECT = "CONNECT"
+    DELETE = "DELETE"
+    GET = "GET"
+    HEAD = "HEAD"
+    OPTIONS = "OPTIONS"
+    PATCH = "PATCH"
+    POST = "POST"
+    PUT = "PUT"
+    TRACE = "TRACE"
+
+
+@dataclass(frozen=True, slots=True)
+class HTTPSRedirectPolicy:
+    """Redirect behavior for :class:`SafeHTTPSClient` requests."""
+
+    follow_redirects: bool = False
+    max_redirects: int = _DEFAULT_MAX_REDIRECTS
+    allow_cross_origin_redirects: bool = False
+
+
 class AddressResolver(Protocol):
     """Resolve a hostname to numeric socket addresses."""
 
@@ -435,6 +474,29 @@ def _normalize_allowed_hosts(allowed_hosts: Iterable[str] | None) -> frozenset[s
     return frozenset(normalized_hosts)
 
 
+def _validate_target_path_and_query(path: str, query: str) -> None:
+    if not path.startswith("/") or "?" in path or "#" in path or "#" in query:
+        raise _policy_error(INVALID_URL)
+    _validate_percent_encoding(path)
+    _validate_percent_encoding(query)
+
+
+def _validate_target_components(
+    hostname: str,
+    path: str,
+    query: str,
+    *,
+    bracketed_hostname: bool,
+    require_ascii_hostname: bool,
+) -> IPAddress | None:
+    _validate_url_characters(hostname + path + query)
+    if require_ascii_hostname:
+        _require_ascii(AMBIGUOUS_ENCODING, hostname)
+    _require_ascii(AMBIGUOUS_ENCODING, path, query)
+    _validate_target_path_and_query(path, query)
+    return _validate_hostname(hostname, bracketed=bracketed_hostname)
+
+
 def parse_https_url(url: str) -> HTTPSRequestTarget:
     """Parse and normalize an HTTPS URL without performing DNS resolution.
 
@@ -483,13 +545,14 @@ def parse_https_url(url: str) -> HTTPSRequestTarget:
         raise _policy_error(INVALID_HOST)
 
     port, explicit_port = _parse_port(parsed.netloc)
-    ip_address = _validate_hostname(hostname, bracketed=parsed.netloc.startswith("["))
     path = parsed.path or "/"
-    if not path.startswith("/"):
-        raise _policy_error(INVALID_URL)
-    _require_ascii(AMBIGUOUS_ENCODING, path, parsed.query)
-    _validate_percent_encoding(path)
-    _validate_percent_encoding(parsed.query)
+    ip_address = _validate_target_components(
+        hostname,
+        path,
+        parsed.query,
+        bracketed_hostname=parsed.netloc.startswith("["),
+        require_ascii_hostname=False,
+    )
 
     target = HTTPSRequestTarget(
         hostname=hostname.lower(),
@@ -515,8 +578,9 @@ def validate(
     The URL is parsed and normalized first. Hostname targets are resolved and
     every answer is checked against the outbound address policy. IP literals
     are already checked by URL parsing and do not trigger DNS resolution.
-    This function is a point-in-time preflight check;     request execution still performs fresh DNS resolution and address
-    validation immediately before selecting or opening a connection.
+    This function is a point-in-time preflight check; request execution still
+    performs fresh DNS resolution and address validation immediately before
+    selecting or opening a connection.
 
     Args:
         url: An absolute HTTPS URL.
@@ -540,8 +604,59 @@ def validate(
     return target
 
 
+def validate_target(
+    target: HTTPSRequestTarget,
+    *,
+    allowed_hosts: Iterable[str] | None = None,
+) -> HTTPSRequestTarget:
+    """Validate a prebuilt HTTPS request target against URL and host policy.
+
+    This is the target-object equivalent of :func:`validate` and applies the
+    same structural checks, IP-literal address policy, and optional exact host
+    allowlist without performing DNS resolution or network I/O.
+
+    Args:
+        target: The request target to validate.
+        allowed_hosts: Optional exact normalized host allowlist.
+
+    Returns:
+        The validated target.
+
+    Raises:
+        HTTPSPolicyError: If the target is malformed or violates policy.
+    """
+
+    return _validate_target(target, _normalize_allowed_hosts(allowed_hosts))
+
+
 def _in_any_network(address: IPAddress, networks: Iterable[_IPNetwork]) -> bool:
     return any(address in network for network in networks if address.version == network.version)
+
+
+_ADDRESS_REASON_CHECKS: tuple[tuple[str, Callable[[ResolvedAddress], bool]], ...] = (
+    (
+        IPV4_MAPPED_IPV6,
+        lambda candidate: isinstance(candidate.address, ipaddress.IPv6Address) and candidate.address.ipv4_mapped is not None,
+    ),
+    (
+        _SCOPED_ADDRESS,
+        lambda candidate: isinstance(candidate.address, ipaddress.IPv6Address) and bool(candidate.scope_id),
+    ),
+    (
+        METADATA_ADDRESS,
+        lambda candidate: _in_any_network(candidate.address, _METADATA_NETWORKS),
+    ),
+    (
+        _SPECIAL_USE_ADDRESS,
+        lambda candidate: _in_any_network(candidate.address, _SPECIAL_USE_NETWORKS),
+    ),
+    (_MULTICAST_ADDRESS, lambda candidate: candidate.address.is_multicast),
+    (_LOOPBACK_ADDRESS, lambda candidate: candidate.address.is_loopback),
+    (_LINK_LOCAL_ADDRESS, lambda candidate: candidate.address.is_link_local),
+    (_UNSPECIFIED_ADDRESS, lambda candidate: candidate.address.is_unspecified),
+    (_RESERVED_ADDRESS, lambda candidate: candidate.address.is_reserved),
+    (_PRIVATE_ADDRESS, lambda candidate: candidate.address.is_private),
+)
 
 
 def _address_reason(address: ResolvedAddress) -> str | None:
@@ -556,27 +671,9 @@ def _address_reason(address: ResolvedAddress) -> str | None:
         return _FAMILY_MISMATCH
     if not _is_valid_port(address.port):
         return INVALID_PORT
-    if isinstance(address.address, ipaddress.IPv6Address):
-        if address.address.ipv4_mapped is not None:
-            return IPV4_MAPPED_IPV6
-        if address.scope_id:
-            return "scoped_address"
-    if _in_any_network(address.address, _METADATA_NETWORKS):
-        return METADATA_ADDRESS
-    if _in_any_network(address.address, _SPECIAL_USE_NETWORKS):
-        return "special_use"
-    if address.address.is_multicast:
-        return "multicast"
-    if address.address.is_loopback:
-        return "loopback"
-    if address.address.is_link_local:
-        return "link_local"
-    if address.address.is_unspecified:
-        return "unspecified"
-    if address.address.is_reserved:
-        return "reserved"
-    if address.address.is_private:
-        return "private"
+    for reason, check in _ADDRESS_REASON_CHECKS:
+        if check(address):
+            return reason
     if not address.address.is_global:
         return UNSAFE_ADDRESS
     return None
@@ -741,6 +838,24 @@ class SystemAddressResolver:
         return unique_addresses
 
 
+def _invalid_connected_peer_error() -> HTTPSTransportError:
+    return HTTPSTransportError(
+        HTTP_IO_FAILED,
+        retryable=False,
+        details={"reason": _INVALID_CONNECTED_PEER_REASON},
+    )
+
+
+def _parse_connected_peer(peer: object) -> tuple[IPAddress, int]:
+    if not isinstance(peer, tuple) or len(peer) < 2 or not isinstance(peer[0], str) or not _is_valid_port(peer[1]):
+        raise _invalid_connected_peer_error()
+    try:
+        peer_address = ipaddress.ip_address(peer[0])
+    except ValueError:
+        raise _invalid_connected_peer_error() from None
+    return peer_address, peer[1]
+
+
 class SocketAddressConnector:
     """Open a TCP socket to a validated numeric address without proxy handling."""
 
@@ -751,22 +866,7 @@ class SocketAddressConnector:
             connected_socket = socket.socket(address.family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
             connected_socket.settimeout(timeout)
             connected_socket.connect(address.sockaddr)
-            peer = connected_socket.getpeername()
-            if not isinstance(peer, tuple) or len(peer) < 2 or not isinstance(peer[0], str) or not _is_valid_port(peer[1]):
-                raise HTTPSTransportError(
-                    HTTP_IO_FAILED,
-                    retryable=False,
-                    details={"reason": "invalid_connected_peer"},
-                )
-            try:
-                peer_address = ipaddress.ip_address(peer[0])
-            except ValueError:
-                raise HTTPSTransportError(
-                    HTTP_IO_FAILED,
-                    retryable=False,
-                    details={"reason": "invalid_connected_peer"},
-                ) from None
-            peer_port = peer[1]
+            peer_address, peer_port = _parse_connected_peer(connected_socket.getpeername())
             if peer_address != address.address or peer_port != address.port:
                 raise HTTPSTransportError(
                     PEER_ADDRESS_MISMATCH,
@@ -798,9 +898,9 @@ def _default_ssl_context() -> ssl.SSLContext:
 
 
 def _validate_ssl_context(context: object) -> None:
-    if isinstance(context, ssl.SSLContext) and (
-        context.minimum_version < ssl.TLSVersion.TLSv1_2 or context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname
-    ):
+    if not isinstance(context, ssl.SSLContext):
+        return
+    if context.minimum_version < ssl.TLSVersion.TLSv1_2 or context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
         raise _policy_error(INSECURE_TLS_CONTEXT)
 
 
@@ -829,6 +929,24 @@ def _validate_allow_cross_origin_redirects(allow_cross_origin_redirects: bool) -
         raise _policy_error(INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS)
 
 
+def _normalize_redirect_policy(
+    redirect_policy: HTTPSRedirectPolicy | None,
+) -> tuple[bool, int, bool]:
+    if redirect_policy is None:
+        redirect_policy = HTTPSRedirectPolicy()
+    elif not isinstance(redirect_policy, HTTPSRedirectPolicy):
+        raise _policy_error(INVALID_REDIRECT_POLICY)
+
+    _validate_follow_redirects(redirect_policy.follow_redirects)
+    _validate_max_redirects(redirect_policy.max_redirects)
+    _validate_allow_cross_origin_redirects(redirect_policy.allow_cross_origin_redirects)
+    return (
+        redirect_policy.follow_redirects,
+        redirect_policy.max_redirects,
+        redirect_policy.allow_cross_origin_redirects,
+    )
+
+
 def _validate_revalidate_dns_on_reuse(revalidate_dns_on_reuse: bool) -> None:
     if not isinstance(revalidate_dns_on_reuse, bool):
         raise _policy_error(INVALID_REVALIDATE_DNS_ON_REUSE)
@@ -852,7 +970,9 @@ def _read_limited_body(response: http.client.HTTPResponse, max_response_bytes: i
     return body
 
 
-def _validate_method(method: str) -> str:
+def _validate_method(method: HTTPMethod | str) -> str:
+    if isinstance(method, HTTPMethod):
+        return method.value
     if not isinstance(method, str) or not _HTTP_TOKEN.fullmatch(method):
         raise _policy_error(INVALID_METHOD)
     return method.upper()
@@ -972,13 +1092,13 @@ def _validate_target(
     if target.port != _DEFAULT_HTTPS_PORT and not target.explicit_port:
         raise _policy_error(INVALID_URL)
     _validate_url_length(len(_absolute_url_for_target(target)))
-    _validate_url_characters(target.hostname + target.path + target.query)
-    _require_ascii(AMBIGUOUS_ENCODING, target.hostname, target.path, target.query)
-    if not target.path.startswith("/") or "?" in target.path or "#" in target.path or "#" in target.query:
-        raise _policy_error(INVALID_URL)
-    _validate_percent_encoding(target.path)
-    _validate_percent_encoding(target.query)
-    hostname_ip_address = _validate_hostname(target.hostname, bracketed=":" in target.hostname)
+    hostname_ip_address = _validate_target_components(
+        target.hostname,
+        target.path,
+        target.query,
+        bracketed_hostname=":" in target.hostname,
+        require_ascii_hostname=True,
+    )
     if hostname_ip_address != target.ip_address:
         raise _policy_error(INVALID_HOST)
     normalized_hostname = str(hostname_ip_address) if hostname_ip_address is not None else target.hostname.lower()
@@ -1001,6 +1121,42 @@ class _PreparedRequest:
     max_response_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class _RequestOptions:
+    """Validated options shared by every request in a redirect chain."""
+
+    method: str
+    target: HTTPSRequestTarget
+    headers: Mapping[str, str]
+    body: bytes | None
+    timeout: float
+    max_response_bytes: int
+    follow_redirects: bool
+    max_redirects: int
+    allow_cross_origin_redirects: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _RedirectRequest:
+    """Validated request state for the next redirect hop."""
+
+    method: str
+    target: HTTPSRequestTarget
+    headers: Mapping[str, str]
+    body: bytes | None
+
+
+@dataclass(slots=True)
+class _RedirectState:
+    """Mutable redirect-loop state for request execution."""
+
+    method: str
+    target: HTTPSRequestTarget
+    headers: Mapping[str, str]
+    body: bytes | None
+    redirects_followed: int = 0
+
+
 @dataclass(slots=True)
 class _PooledConnection:
     """An idle HTTP connection bound to one validated endpoint and origin."""
@@ -1011,213 +1167,13 @@ class _PooledConnection:
     last_used: float
 
 
-class SafeHTTPSClient:
-    """Send HTTPS requests to DNS-pinned, globally routable targets."""
+class _ConnectionPool:
+    """Manage idle HTTP connections without owning request policy."""
 
-    def __init__(
-        self,
-        resolver: AddressResolver | None = None,
-        connector: AddressConnector | None = None,
-        ssl_context: ssl.SSLContext | None = None,
-        *,
-        revalidate_dns_on_reuse: bool = False,
-        max_connection_attempts: int = _DEFAULT_MAX_CONNECTION_ATTEMPTS,
-        allowed_hosts: Iterable[str] | None = None,
-    ) -> None:
-        _validate_revalidate_dns_on_reuse(revalidate_dns_on_reuse)
-        _validate_max_connection_attempts(max_connection_attempts)
-        self.resolver = resolver if resolver is not None else SystemAddressResolver()
-        self.connector = connector if connector is not None else SocketAddressConnector()
-        self.ssl_context = ssl_context or _default_ssl_context()
-        self.revalidate_dns_on_reuse = revalidate_dns_on_reuse
-        self.max_connection_attempts = max_connection_attempts
-        self.allowed_hosts = _normalize_allowed_hosts(allowed_hosts)
-        _validate_ssl_context(self.ssl_context)
+    def __init__(self) -> None:
         self._idle_connections: dict[tuple[str, str, int], list[_PooledConnection]] = {}
 
-    def request(
-        self,
-        method: str,
-        target: str | HTTPSRequestTarget,
-        *,
-        headers: Mapping[str, str] | None = None,
-        body: bytes | bytearray | memoryview | str | None = None,
-        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
-        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
-        follow_redirects: bool = False,
-        max_redirects: int = _DEFAULT_MAX_REDIRECTS,
-        allow_cross_origin_redirects: bool = False,
-    ) -> HTTPSResponse:
-        """Send one validated HTTPS request and fully read its response.
-
-        A string target is parsed with :func:`parse_https_url`; an existing
-        :class:`HTTPSRequestTarget` is validated again before network access.
-        The response body is bounded by ``max_response_bytes``. Redirects are
-        disabled by default. When ``follow_redirects=True``, redirects are
-        followed only for ``301``, ``302``, ``303``, ``307``, and ``308`` up
-        to ``max_redirects`` hops with loop detection. Relative ``Location``
-        values are resolved against the current request URL.
-
-        For redirect methods:
-
-        - ``307`` and ``308`` preserve method and body.
-        - ``303`` preserves ``HEAD`` and converts every other method to
-          ``GET`` with no body.
-        - ``301`` and ``302`` convert ``POST`` to ``GET`` with no body,
-          preserve ``GET`` and ``HEAD``, and otherwise preserve method/body.
-
-        Every followed hop performs fresh parsing and policy validation. A new
-        connection performs DNS resolution, address validation, and TLS
-        hostname/certificate verification. With the default
-        ``revalidate_dns_on_reuse=False``, a matching idle connection is reused
-        without a fresh DNS lookup. Set it to ``True`` to require current
-        resolver answers before pooled reuse. Cross-origin redirects are blocked
-        unless ``allow_cross_origin_redirects=True``. When a cross-origin
-        redirect is allowed, ``Authorization``, ``Proxy-Authorization``, and
-        ``Cookie`` headers are stripped before the redirected request.
-
-        Args:
-            method: An HTTP method token, such as ``"GET"`` or ``"POST"``.
-            target: An HTTPS URL or parsed request target.
-            headers: Optional ASCII request headers. ``Host`` is managed by
-                the client and cannot be supplied.
-            body: Optional UTF-8 string or bytes-like request body.
-            timeout: Positive socket and HTTP timeout in seconds.
-            max_response_bytes: Positive upper bound for the response body.
-            follow_redirects: Whether to follow supported redirect responses.
-            max_redirects: Maximum number of redirects to follow.
-            allow_cross_origin_redirects: Whether redirects may change origin.
-
-        Returns:
-            The status, headers, and fully read response body.
-
-        Raises:
-            HTTPSPolicyError: If inputs, targets, or redirect policies violate
-                HTTPS policy.
-            HTTPSTransportError: If DNS, connection, TLS, HTTP I/O, or
-                redirect exchange handling fails.
-        """
-        normalized_method = _validate_method(method)
-        _validate_timeout(timeout)
-        _validate_max_response_bytes(max_response_bytes)
-        _validate_follow_redirects(follow_redirects)
-        _validate_max_redirects(max_redirects)
-        _validate_allow_cross_origin_redirects(allow_cross_origin_redirects)
-
-        current_target = _validate_target(
-            parse_https_url(target) if isinstance(target, str) else target,
-            self.allowed_hosts,
-        )
-        current_method = normalized_method
-        current_body = _normalize_body(body)
-        current_headers = _validate_headers(headers)
-        redirects_followed = 0
-        visited_redirects = {_redirect_key(current_target)}
-
-        while True:
-            prepared = _PreparedRequest(
-                method=current_method,
-                target=current_target,
-                headers=_headers_with_host(current_headers, current_target.host_header),
-                body=current_body,
-                timeout=timeout,
-                max_response_bytes=max_response_bytes,
-            )
-            response = self._request_once(prepared)
-            if not follow_redirects or response.status_code not in _REDIRECT_STATUS_CODES:
-                return response
-
-            location = _redirect_location(response.headers)
-            if location is None:
-                return response
-
-            if redirects_followed >= max_redirects:
-                raise HTTPSTransportError(
-                    REDIRECT_LIMIT_EXCEEDED,
-                    retryable=False,
-                    details={"max_redirects": max_redirects},
-                )
-
-            next_target = _validate_target(_redirect_target(current_target, location), self.allowed_hosts)
-            current_origin = _origin_for_target(current_target)
-            next_origin = _origin_for_target(next_target)
-            if current_origin != next_origin:
-                if not allow_cross_origin_redirects:
-                    raise _policy_error(
-                        CROSS_ORIGIN_REDIRECT,
-                        source_origin=_origin_to_string(current_origin),
-                        redirect_origin=_origin_to_string(next_origin),
-                    )
-                current_headers = _strip_cross_origin_sensitive_headers(current_headers)
-
-            next_redirect_key = _redirect_key(next_target)
-            if next_redirect_key in visited_redirects:
-                raise HTTPSTransportError(
-                    REDIRECT_LOOP,
-                    retryable=False,
-                    details={"reason": "redirect_target_revisited"},
-                )
-            visited_redirects.add(next_redirect_key)
-
-            next_method, next_body = _redirect_method_and_body(response.status_code, current_method, current_body)
-            if current_body is not None and next_body is None:
-                current_headers = _strip_body_framing_headers(current_headers)
-            current_method, current_body = next_method, next_body
-            current_target = next_target
-            redirects_followed += 1
-
-    def close(self) -> None:
-        """Close all idle connections owned by this client."""
-
-        idle_connections = tuple(connection for connections in self._idle_connections.values() for connection in connections)
-        self._idle_connections.clear()
-        for pooled_connection in idle_connections:
-            pooled_connection.connection.close()
-
-    def __enter__(self) -> SafeHTTPSClient:
-        return self
-
-    def __exit__(self, _exc_type: object, _exc_value: object, _traceback: object) -> None:
-        self.close()
-
-    def _request_once(self, request: _PreparedRequest) -> HTTPSResponse:
-        addresses: tuple[ResolvedAddress, ...] | None = None
-        if self.revalidate_dns_on_reuse:
-            addresses = self._resolve(request.target)
-        pooled_connection = self._acquire_connection(request.target, addresses, request.timeout)
-        if pooled_connection is None:
-            if addresses is None:
-                addresses = self._resolve(request.target)
-            address, raw_socket = self._connect(addresses, request.timeout)
-            tls_socket = self._wrap_tls(raw_socket, request.target.hostname)
-            connection = http.client.HTTPConnection(request.target.hostname, request.target.port, timeout=request.timeout)
-            connection.sock = tls_socket
-            pooled_connection = _PooledConnection(
-                origin=_origin_for_target(request.target),
-                address=address,
-                connection=connection,
-                last_used=time.monotonic(),
-            )
-        return self._request_over_connection(pooled_connection, request)
-
-    def _connect(self, addresses: Iterable[ResolvedAddress], timeout: float) -> tuple[ResolvedAddress, socket.socket]:
-        last_connection_error: HTTPSTransportError | None = None
-        attempted_addresses = tuple(addresses)[: self.max_connection_attempts]
-        for address in attempted_addresses:
-            try:
-                return address, self.connector.connect(address, timeout)
-            except HTTPSTransportError as error:
-                if error.code not in {CONNECTION_FAILED, CONNECTION_TIMEOUT}:
-                    raise
-                last_connection_error = error
-            except OSError as error:
-                last_connection_error = _connection_error(error)
-
-        if last_connection_error is not None:
-            raise last_connection_error
-        raise HTTPSTransportError(CONNECTION_FAILED)
-
-    def _acquire_connection(
+    def acquire(
         self,
         target: HTTPSRequestTarget,
         addresses: tuple[ResolvedAddress, ...] | None,
@@ -1248,7 +1204,7 @@ class SafeHTTPSClient:
         self._idle_connections.pop(origin, None)
         return None
 
-    def _release_connection(self, pooled_connection: _PooledConnection) -> None:
+    def release(self, pooled_connection: _PooledConnection) -> None:
         if pooled_connection.connection.sock is None:
             pooled_connection.connection.close()
             return
@@ -1256,6 +1212,12 @@ class SafeHTTPSClient:
         pooled_connection.last_used = time.monotonic()
         self._idle_connections.setdefault(pooled_connection.origin, []).append(pooled_connection)
         self._evict_excess_connections()
+
+    def close(self) -> None:
+        idle_connections = tuple(connection for connections in self._idle_connections.values() for connection in connections)
+        self._idle_connections.clear()
+        for pooled_connection in idle_connections:
+            pooled_connection.connection.close()
 
     def _expire_idle_connections(self) -> None:
         cutoff = time.monotonic() - _IDLE_CONNECTION_TIMEOUT_SECONDS
@@ -1283,6 +1245,423 @@ class SafeHTTPSClient:
             if not connections:
                 self._idle_connections.pop(pooled_connection.origin)
             pooled_connection.connection.close()
+
+
+class SafeHTTPSClient:
+    """Send HTTPS requests to DNS-pinned, globally routable targets."""
+
+    def __init__(
+        self,
+        resolver: AddressResolver | None = None,
+        connector: AddressConnector | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        *,
+        revalidate_dns_on_reuse: bool = False,
+        max_connection_attempts: int = _DEFAULT_MAX_CONNECTION_ATTEMPTS,
+        allowed_hosts: Iterable[str] | None = None,
+    ) -> None:
+        _validate_revalidate_dns_on_reuse(revalidate_dns_on_reuse)
+        _validate_max_connection_attempts(max_connection_attempts)
+        self.resolver = resolver if resolver is not None else SystemAddressResolver()
+        self.connector = connector if connector is not None else SocketAddressConnector()
+        self.ssl_context = _default_ssl_context() if ssl_context is None else ssl_context
+        self.revalidate_dns_on_reuse = revalidate_dns_on_reuse
+        self.max_connection_attempts = max_connection_attempts
+        self.allowed_hosts = _normalize_allowed_hosts(allowed_hosts)
+        _validate_ssl_context(self.ssl_context)
+        self._connection_pool = _ConnectionPool()
+
+    def request(
+        self,
+        method: HTTPMethod | str,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | bytearray | memoryview | str | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        """Send one validated HTTPS request and fully read its response.
+
+        A string target is parsed with :func:`parse_https_url`; an existing
+        :class:`HTTPSRequestTarget` is validated again before network access.
+        The response body is bounded by ``max_response_bytes``. Redirects are
+        configured with ``redirect_policy`` and are disabled by default.
+        When enabled, redirects are followed only for ``301``, ``302``,
+        ``303``, ``307``, and ``308`` with bounded hop count and loop
+        detection. Relative ``Location`` values are resolved against the
+        current request URL.
+
+        For redirect methods:
+
+        - ``307`` and ``308`` preserve method and body.
+        - ``303`` preserves ``HEAD`` and converts every other method to
+          ``GET`` with no body.
+        - ``301`` and ``302`` convert ``POST`` to ``GET`` with no body,
+          preserve ``GET`` and ``HEAD``, and otherwise preserve method/body.
+
+        Every followed hop performs fresh parsing and policy validation. A new
+        connection performs DNS resolution, address validation, and TLS
+        hostname/certificate verification. With the default
+        ``revalidate_dns_on_reuse=False``, a matching idle connection is reused
+        without a fresh DNS lookup. Set it to ``True`` to require current
+        resolver answers before pooled reuse. Cross-origin redirects are blocked
+        unless ``redirect_policy.allow_cross_origin_redirects=True``.
+        When a cross-origin redirect is allowed, ``Authorization``,
+        ``Proxy-Authorization``, and ``Cookie`` headers are stripped before
+        the redirected request.
+
+        Args:
+            method: An HTTP method token, such as ``"GET"`` or ``"POST"``,
+                or a :class:`HTTPMethod` enum value.
+            target: An HTTPS URL or parsed request target.
+            headers: Optional ASCII request headers. ``Host`` is managed by
+                the client and cannot be supplied.
+            body: Optional UTF-8 string or bytes-like request body.
+            timeout: Positive socket and HTTP timeout in seconds.
+            max_response_bytes: Positive upper bound for the response body.
+            redirect_policy: Optional redirect policy object. When omitted,
+                redirects remain disabled with default limits.
+
+        Returns:
+            The status, headers, and fully read response body.
+
+        Raises:
+            HTTPSPolicyError: If inputs, targets, or redirect policies violate
+                HTTPS policy.
+            HTTPSTransportError: If DNS, connection, TLS, HTTP I/O, or
+                redirect exchange handling fails.
+        """
+        options = self._prepare_request(
+            method,
+            target,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+        return self._request_with_redirects(options)
+
+    def get(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.GET,
+            target,
+            headers=headers,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def post(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | bytearray | memoryview | str | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.POST,
+            target,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def put(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | bytearray | memoryview | str | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.PUT,
+            target,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def patch(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | bytearray | memoryview | str | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.PATCH,
+            target,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def delete(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | bytearray | memoryview | str | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.DELETE,
+            target,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def head(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.HEAD,
+            target,
+            headers=headers,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def options(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.OPTIONS,
+            target,
+            headers=headers,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def _prepare_request(
+        self,
+        method: HTTPMethod | str,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None,
+        body: bytes | bytearray | memoryview | str | None,
+        timeout: float,
+        max_response_bytes: int,
+        redirect_policy: HTTPSRedirectPolicy | None,
+    ) -> _RequestOptions:
+        normalized_method = _validate_method(method)
+        _validate_timeout(timeout)
+        _validate_max_response_bytes(max_response_bytes)
+        normalized_follow_redirects, normalized_max_redirects, normalized_allow_cross_origin_redirects = (
+            _normalize_redirect_policy(
+                redirect_policy,
+            )
+        )
+
+        normalized_target = _validate_target(
+            parse_https_url(target) if isinstance(target, str) else target,
+            self.allowed_hosts,
+        )
+        return _RequestOptions(
+            method=normalized_method,
+            target=normalized_target,
+            headers=_validate_headers(headers),
+            body=_normalize_body(body),
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            follow_redirects=normalized_follow_redirects,
+            max_redirects=normalized_max_redirects,
+            allow_cross_origin_redirects=normalized_allow_cross_origin_redirects,
+        )
+
+    def _request_with_redirects(self, options: _RequestOptions) -> HTTPSResponse:
+        state = _RedirectState(
+            method=options.method,
+            target=options.target,
+            headers=options.headers,
+            body=options.body,
+        )
+        visited_redirects = {_redirect_key(state.target)}
+
+        while True:
+            prepared = _PreparedRequest(
+                method=state.method,
+                target=state.target,
+                headers=_headers_with_host(state.headers, state.target.host_header),
+                body=state.body,
+                timeout=options.timeout,
+                max_response_bytes=options.max_response_bytes,
+            )
+            response = self._request_once(prepared)
+            if not options.follow_redirects or response.status_code not in _REDIRECT_STATUS_CODES:
+                return response
+
+            redirect_request = self._prepare_redirect_request(
+                current_method=state.method,
+                current_target=state.target,
+                current_headers=state.headers,
+                current_body=state.body,
+                response=response,
+                redirects_followed=state.redirects_followed,
+                max_redirects=options.max_redirects,
+                visited_redirects=visited_redirects,
+                allow_cross_origin_redirects=options.allow_cross_origin_redirects,
+            )
+            if redirect_request is None:
+                return response
+
+            state.method = redirect_request.method
+            state.target = redirect_request.target
+            state.headers = redirect_request.headers
+            state.body = redirect_request.body
+            state.redirects_followed += 1
+
+    def _prepare_redirect_request(
+        self,
+        *,
+        current_method: str,
+        current_target: HTTPSRequestTarget,
+        current_headers: Mapping[str, str],
+        current_body: bytes | None,
+        response: HTTPSResponse,
+        redirects_followed: int,
+        max_redirects: int,
+        visited_redirects: set[tuple[str, str, int, str, str]],
+        allow_cross_origin_redirects: bool,
+    ) -> _RedirectRequest | None:
+        location = _redirect_location(response.headers)
+        if location is None:
+            return None
+
+        if redirects_followed >= max_redirects:
+            raise HTTPSTransportError(
+                REDIRECT_LIMIT_EXCEEDED,
+                retryable=False,
+                details={"max_redirects": max_redirects},
+            )
+
+        next_target = _validate_target(_redirect_target(current_target, location), self.allowed_hosts)
+        next_headers = current_headers
+        current_origin = _origin_for_target(current_target)
+        next_origin = _origin_for_target(next_target)
+        if current_origin != next_origin:
+            if not allow_cross_origin_redirects:
+                raise _policy_error(
+                    CROSS_ORIGIN_REDIRECT,
+                    source_origin=_origin_to_string(current_origin),
+                    redirect_origin=_origin_to_string(next_origin),
+                )
+            next_headers = _strip_cross_origin_sensitive_headers(next_headers)
+
+        next_redirect_key = _redirect_key(next_target)
+        if next_redirect_key in visited_redirects:
+            raise HTTPSTransportError(
+                REDIRECT_LOOP,
+                retryable=False,
+                details={"reason": "redirect_target_revisited"},
+            )
+        visited_redirects.add(next_redirect_key)
+
+        next_method, next_body = _redirect_method_and_body(response.status_code, current_method, current_body)
+        if current_body is not None and next_body is None:
+            next_headers = _strip_body_framing_headers(next_headers)
+        return _RedirectRequest(next_method, next_target, next_headers, next_body)
+
+    def close(self) -> None:
+        """Close all idle connections owned by this client."""
+
+        self._connection_pool.close()
+
+    def __enter__(self) -> SafeHTTPSClient:
+        return self
+
+    def __exit__(self, _exc_type: object, _exc_value: object, _traceback: object) -> None:
+        self.close()
+
+    def _request_once(self, request: _PreparedRequest) -> HTTPSResponse:
+        addresses: tuple[ResolvedAddress, ...] | None = None
+        if self.revalidate_dns_on_reuse:
+            addresses = self._resolve(request.target)
+        pooled_connection = self._connection_pool.acquire(request.target, addresses, request.timeout)
+        if pooled_connection is None:
+            if addresses is None:
+                addresses = self._resolve(request.target)
+            pooled_connection = self._open_connection(request.target, addresses, request.timeout)
+        return self._request_over_connection(pooled_connection, request)
+
+    def _open_connection(
+        self,
+        target: HTTPSRequestTarget,
+        addresses: Iterable[ResolvedAddress],
+        timeout: float,
+    ) -> _PooledConnection:
+        address, raw_socket = self._connect(addresses, timeout)
+        tls_socket = self._wrap_tls(raw_socket, target.hostname)
+        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
+        connection.sock = tls_socket
+        return _PooledConnection(
+            origin=_origin_for_target(target),
+            address=address,
+            connection=connection,
+            last_used=time.monotonic(),
+        )
+
+    def _connect(self, addresses: Iterable[ResolvedAddress], timeout: float) -> tuple[ResolvedAddress, socket.socket]:
+        last_connection_error: HTTPSTransportError | None = None
+        attempted_addresses = tuple(addresses)[: self.max_connection_attempts]
+        for address in attempted_addresses:
+            try:
+                return address, self.connector.connect(address, timeout)
+            except HTTPSTransportError as error:
+                if error.code not in {CONNECTION_FAILED, CONNECTION_TIMEOUT}:
+                    raise
+                last_connection_error = error
+            except OSError as error:
+                last_connection_error = _connection_error(error)
+
+        if last_connection_error is not None:
+            raise last_connection_error
+        raise HTTPSTransportError(CONNECTION_FAILED)
 
     def _resolve(self, target: HTTPSRequestTarget) -> tuple[ResolvedAddress, ...]:
         if target.ip_address is not None:
@@ -1324,7 +1703,7 @@ class SafeHTTPSClient:
             raise _transport_error(HTTP_IO_FAILED, error) from None
         finally:
             if reusable:
-                self._release_connection(pooled_connection)
+                self._connection_pool.release(pooled_connection)
             else:
                 connection.close()
 
@@ -1333,7 +1712,9 @@ __all__ = [
     "AMBIGUOUS_ENCODING",
     "AddressConnector",
     "AddressResolver",
+    "HTTPMethod",
     "HTTPSPolicyError",
+    "HTTPSRedirectPolicy",
     "HTTPSResponse",
     "HTTPSSecurityError",
     "HTTPSRequestTarget",
@@ -1358,6 +1739,7 @@ __all__ = [
     "INVALID_MAX_CONNECTION_ATTEMPTS",
     "INVALID_MAX_REDIRECTS",
     "INVALID_MAX_RESPONSE_BYTES",
+    "INVALID_REDIRECT_POLICY",
     "INVALID_METHOD",
     "INVALID_PORT",
     "INVALID_RESOLVED_ADDRESS",
@@ -1388,5 +1770,6 @@ __all__ = [
     "parse_https_url",
     "validate_address",
     "validate",
+    "validate_target",
     "validate_resolved_addresses",
 ]
