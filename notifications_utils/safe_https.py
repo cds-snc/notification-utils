@@ -900,11 +900,7 @@ def _default_ssl_context() -> ssl.SSLContext:
 def _validate_ssl_context(context: object) -> None:
     if not isinstance(context, ssl.SSLContext):
         return
-    if (
-        context.minimum_version < ssl.TLSVersion.TLSv1_2
-        or context.verify_mode != ssl.CERT_REQUIRED
-        or not context.check_hostname
-    ):
+    if context.minimum_version < ssl.TLSVersion.TLSv1_2 or context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
         raise _policy_error(INSECURE_TLS_CONTEXT)
 
 
@@ -1496,8 +1492,10 @@ class SafeHTTPSClient:
         normalized_method = _validate_method(method)
         _validate_timeout(timeout)
         _validate_max_response_bytes(max_response_bytes)
-        normalized_follow_redirects, normalized_max_redirects, normalized_allow_cross_origin_redirects = _normalize_redirect_policy(
-            redirect_policy,
+        normalized_follow_redirects, normalized_max_redirects, normalized_allow_cross_origin_redirects = (
+            _normalize_redirect_policy(
+                redirect_policy,
+            )
         )
 
         normalized_target = _validate_target(
