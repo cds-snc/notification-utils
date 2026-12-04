@@ -1,4 +1,10 @@
-"""Pure URL, target, and request-input policy for safe HTTPS."""
+"""Pure URL, target, and request-input policy for safe HTTPS.
+
+This module answers questions that can be decided from caller-provided values
+alone: URL syntax, normalized targets, headers, bodies, timeouts, allowlists,
+and redirect options. It performs no DNS, socket, TLS, or HTTP I/O, keeping
+policy decisions independently testable and reusable by the client seams.
+"""
 
 from __future__ import annotations
 
@@ -54,19 +60,23 @@ _BODY_FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
 
 
 def _is_control_code(code: int) -> bool:
+    """Return whether ``code`` is an HTTP control character."""
     return code < 0x20 or code == 0x7F
 
 
 def _require_ascii(code: str, *components: str) -> None:
+    """Reject any component containing non-ASCII characters."""
     if not all(component.isascii() for component in components):
         raise _policy_error(code)
 
 
 def _is_valid_header_value(value: str) -> bool:
+    """Return whether a header value meets the transport's ASCII policy."""
     return value.isascii() and not any(_is_control_code(ord(character)) and character != "\t" for character in value)
 
 
 def _validate_percent_encoding(component: str) -> None:
+    """Reject malformed or control-character percent escapes."""
     index = 0
     while index < len(component):
         if component[index] != "%":
@@ -82,6 +92,7 @@ def _validate_percent_encoding(component: str) -> None:
 
 
 def _validate_hostname(hostname: str, *, bracketed: bool) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Normalize and validate a hostname or IP literal."""
     _require_ascii(NON_ASCII_HOSTNAME, hostname)
 
     if not hostname or len(hostname) > _MAX_HOSTNAME_LENGTH or hostname.endswith("."):
@@ -107,6 +118,7 @@ def _validate_hostname(hostname: str, *, bracketed: bool) -> ipaddress.IPv4Addre
 
 
 def _parse_port(netloc: str) -> tuple[int, bool]:
+    """Parse an authority port and report whether it was explicit."""
     if netloc.startswith("["):
         closing_bracket = netloc.find("]")
         if closing_bracket == -1:
@@ -134,6 +146,7 @@ def _parse_port(netloc: str) -> tuple[int, bool]:
 
 
 def _validate_url_characters(url: str) -> None:
+    """Reject controls, whitespace, and backslashes before URL parsing."""
     if any(character.isspace() or _is_control_code(ord(character)) for character in url):
         raise _policy_error(AMBIGUOUS_ENCODING)
     if "\\" in url:
@@ -141,11 +154,13 @@ def _validate_url_characters(url: str) -> None:
 
 
 def _validate_url_length(length: int) -> None:
+    """Enforce the maximum accepted URL length."""
     if length > _MAX_URL_LENGTH:
         raise _policy_error(URL_TOO_LONG, max_url_length=_MAX_URL_LENGTH, url_length=length)
 
 
 def _normalize_allowed_hosts(allowed_hosts: Iterable[str] | None) -> frozenset[str]:
+    """Normalize an exact hostname/IP allowlist."""
     if allowed_hosts is None:
         return frozenset()
     if isinstance(allowed_hosts, str):
@@ -170,6 +185,7 @@ def _normalize_allowed_hosts(allowed_hosts: Iterable[str] | None) -> frozenset[s
 
 
 def _validate_target_path_and_query(path: str, query: str) -> None:
+    """Validate request-target path, query, and percent encoding."""
     if not path.startswith("/") or "?" in path or "#" in path or "#" in query:
         raise _policy_error(INVALID_URL)
     _validate_percent_encoding(path)
@@ -184,6 +200,7 @@ def _validate_target_components(
     bracketed_hostname: bool,
     require_ascii_hostname: bool,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Validate the URL components shared by raw and prebuilt targets."""
     _validate_url_characters(hostname + path + query)
     if require_ascii_hostname:
         _require_ascii(AMBIGUOUS_ENCODING, hostname)
@@ -250,6 +267,7 @@ def _validate_target(
     target: HTTPSRequestTarget,
     allowed_hosts: frozenset[str] = frozenset(),
 ) -> HTTPSRequestTarget:
+    """Revalidate a normalized target and apply optional host policy."""
     if not isinstance(target, HTTPSRequestTarget):
         raise _policy_error(INVALID_URL)
     if not isinstance(target.hostname, str) or not isinstance(target.path, str) or not isinstance(target.query, str):
@@ -289,16 +307,19 @@ def validate_target(
 
 
 def _validate_timeout(timeout: float) -> None:
+    """Require a finite positive request timeout."""
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise _policy_error(INVALID_TIMEOUT)
 
 
 def _validate_max_response_bytes(max_response_bytes: int) -> None:
+    """Require a positive integer response-body limit."""
     if not isinstance(max_response_bytes, int) or isinstance(max_response_bytes, bool) or max_response_bytes <= 0:
         raise _policy_error(INVALID_MAX_RESPONSE_BYTES)
 
 
 def _validate_method(method: HTTPMethod | str) -> str:
+    """Normalize an enum or HTTP method token to uppercase text."""
     if isinstance(method, HTTPMethod):
         return method.value
     if not isinstance(method, str) or not _HTTP_TOKEN.fullmatch(method):
@@ -307,6 +328,7 @@ def _validate_method(method: HTTPMethod | str) -> str:
 
 
 def _validate_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
+    """Validate caller headers and return a mutable normalized copy."""
     header_items: tuple[tuple[str, str], ...]
     if headers is None:
         header_items = ()
@@ -334,6 +356,7 @@ def _validate_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
 
 
 def _normalize_body(body: bytes | bytearray | memoryview | str | None) -> bytes | None:
+    """Convert supported request-body values to bytes."""
     if body is None:
         return None
     if isinstance(body, str):
@@ -344,11 +367,13 @@ def _normalize_body(body: bytes | bytearray | memoryview | str | None) -> bytes 
 
 
 def _validate_follow_redirects(follow_redirects: bool) -> None:
+    """Require a boolean redirect-following flag."""
     if not isinstance(follow_redirects, bool):
         raise _policy_error(INVALID_FOLLOW_REDIRECTS)
 
 
 def _validate_max_redirects(max_redirects: int) -> None:
+    """Require a non-negative redirect limit."""
     if not isinstance(max_redirects, int) or isinstance(max_redirects, bool) or max_redirects < 0:
         raise _policy_error(INVALID_MAX_REDIRECTS)
 
@@ -356,6 +381,7 @@ def _validate_max_redirects(max_redirects: int) -> None:
 def _normalize_redirect_policy(
     redirect_policy: HTTPSRedirectPolicy | None,
 ) -> tuple[bool, int, bool]:
+    """Validate and flatten redirect policy options for request execution."""
     if redirect_policy is None:
         redirect_policy = HTTPSRedirectPolicy()
     elif not isinstance(redirect_policy, HTTPSRedirectPolicy):
@@ -373,36 +399,43 @@ def _normalize_redirect_policy(
 
 
 def _validate_revalidate_dns_on_reuse(revalidate_dns_on_reuse: bool) -> None:
+    """Require a boolean pooled-DNS revalidation flag."""
     if not isinstance(revalidate_dns_on_reuse, bool):
         raise _policy_error(INVALID_REVALIDATE_DNS_ON_REUSE)
 
 
 def _validate_max_connection_attempts(max_connection_attempts: int) -> None:
+    """Require at least one bounded connection attempt."""
     if not isinstance(max_connection_attempts, int) or isinstance(max_connection_attempts, bool) or max_connection_attempts < 1:
         raise _policy_error(INVALID_MAX_CONNECTION_ATTEMPTS)
 
 
 def _absolute_url_for_target(target: HTTPSRequestTarget) -> str:
+    """Render a normalized target as an absolute URL for redirect joining."""
     host = f"[{target.hostname}]" if isinstance(target.ip_address, ipaddress.IPv6Address) else target.hostname
     netloc = f"{host}:{target.port}" if target.explicit_port else host
     return urlunsplit((target.scheme, netloc, target.path, target.query, ""))
 
 
 def _headers_with_host(headers: Mapping[str, str], host_header: str) -> dict[str, str]:
+    """Copy headers and add the transport-owned Host header."""
     normalized_headers = dict(headers)
     normalized_headers["Host"] = host_header
     return normalized_headers
 
 
 def _strip_cross_origin_sensitive_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """Remove credentials that must not cross an origin boundary."""
     return {name: value for name, value in headers.items() if name.lower() not in _SENSITIVE_CROSS_ORIGIN_HEADERS}
 
 
 def _strip_body_framing_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """Remove framing headers when a redirect drops the request body."""
     return {name: value for name, value in headers.items() if name.lower() not in _BODY_FRAMING_HEADERS}
 
 
 def _redirect_method_and_body(status_code: int, method: str, body: bytes | None) -> tuple[str, bytes | None]:
+    """Apply the existing method/body rules for each redirect status."""
     if status_code == 303 and method != "HEAD":
         return "GET", None
     if status_code in {301, 302} and method == "POST":

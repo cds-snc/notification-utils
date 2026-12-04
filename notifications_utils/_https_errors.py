@@ -1,4 +1,10 @@
-"""Errors and stable codes used by the safe HTTPS seams."""
+"""Errors and stable codes used by the safe HTTPS seams.
+
+This module owns only the public failure vocabulary and redacted error
+construction. Keeping it independent of policy, resolution, and transport
+prevents lower-level seams from importing client orchestration or duplicating
+error semantics.
+"""
 
 from __future__ import annotations
 
@@ -53,7 +59,17 @@ CROSS_ORIGIN_REDIRECT = "cross_origin_redirect"
 
 
 class HTTPSSecurityError(Exception):
-    """Base class for HTTPS policy and transport failures."""
+    """Base class for all structured safe HTTPS failures.
+
+    The stable fields let callers distinguish permanent policy refusals from
+    retryable transport failures without parsing exception text.
+
+    Attributes:
+        code: Machine-readable error identifier.
+        category: ``"policy"`` or ``"transport"``.
+        retryable: Whether the failure may be retried safely.
+        details: Immutable, redacted structured context for the failure.
+    """
 
     def __init__(
         self,
@@ -71,14 +87,24 @@ class HTTPSSecurityError(Exception):
 
 
 class HTTPSPolicyError(HTTPSSecurityError):
-    """A permanent HTTPS policy violation."""
+    """A permanent refusal caused by URL, host, address, or request policy.
+
+    Policy errors always have ``category == "policy"`` and
+    ``retryable is False``. The ``code`` and safe ``details`` fields identify
+    which input or policy rule rejected the operation.
+    """
 
     def __init__(self, code: str, *, details: Mapping[str, object] | None = None) -> None:
         super().__init__(code, category="policy", retryable=False, details=details)
 
 
 class HTTPSTransportError(HTTPSSecurityError):
-    """A network, TLS, or HTTP transport failure."""
+    """A DNS, connection, TLS, HTTP, or response transport failure.
+
+    Transport errors have ``category == "transport"``. They are retryable by
+    default except where the failure represents a confirmed certificate,
+    peer-address, response-size, or redirect-policy violation.
+    """
 
     def __init__(
         self,
@@ -91,8 +117,10 @@ class HTTPSTransportError(HTTPSSecurityError):
 
 
 def _policy_error(code: str, **details: object) -> HTTPSPolicyError:
+    """Build a policy error with safe structured details."""
     return HTTPSPolicyError(code, details=details)
 
 
 def _transport_error(code: str, error: BaseException, *, retryable: bool = True) -> HTTPSTransportError:
+    """Build a redacted transport error from an underlying exception."""
     return HTTPSTransportError(code, retryable=retryable, details={"exception_type": type(error).__name__})

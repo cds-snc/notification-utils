@@ -1,4 +1,10 @@
-"""Numeric address construction and outbound address policy."""
+"""Numeric address construction and outbound address policy.
+
+This module owns the address-level safety boundary after URL policy and before
+resolution or connection. It validates complete resolver answer sets so the
+connector can receive only numeric candidates that have already passed the
+same centralized policy.
+"""
 
 from __future__ import annotations
 
@@ -80,6 +86,7 @@ _MALFORMED_RECORD_REASONS = frozenset({_UNSUPPORTED_FAMILY, _FAMILY_MISMATCH, IN
 
 
 def _in_any_network(address: IPAddress, networks: Iterable[_IPNetwork]) -> bool:
+    """Return whether an address belongs to a same-family policy network."""
     return any(address in network for network in networks if address.version == network.version)
 
 
@@ -110,6 +117,7 @@ _ADDRESS_REASON_CHECKS: tuple[tuple[str, Callable[[ResolvedAddress], bool]], ...
 
 
 def _address_reason(address: ResolvedAddress) -> str | None:
+    """Return the first policy or record-integrity reason for an address."""
     expected_type: type[IPAddress]
     if address.family == socket.AF_INET:
         expected_type = ipaddress.IPv4Address

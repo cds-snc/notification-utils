@@ -1,4 +1,10 @@
-"""HTTP request orchestration over validated numeric HTTPS connections."""
+"""HTTP request orchestration over validated numeric HTTPS connections.
+
+This is the highest-level private seam: it coordinates already-separated
+policy, resolution, numeric connection, TLS, response, redirect, and pooling
+operations. It owns request lifecycle state but does not reimplement the
+lower-level security decisions.
+"""
 
 from __future__ import annotations
 
@@ -71,10 +77,12 @@ _IDLE_CONNECTION_TIMEOUT_SECONDS = 30.0
 
 
 def _response_too_large(max_response_bytes: int) -> HTTPSTransportError:
+    """Create the non-retryable response-size transport error."""
     return HTTPSTransportError(RESPONSE_TOO_LARGE, retryable=False, details={"max_response_bytes": max_response_bytes})
 
 
 def _read_limited_body(response: http.client.HTTPResponse, max_response_bytes: int) -> bytes:
+    """Read a response body while enforcing the configured size limit."""
     if response.length is not None and response.length > max_response_bytes:
         raise _response_too_large(max_response_bytes)
     body = response.read(max_response_bytes + 1)
@@ -84,19 +92,23 @@ def _read_limited_body(response: http.client.HTTPResponse, max_response_bytes: i
 
 
 def _origin_for_target(target: HTTPSRequestTarget) -> tuple[str, str, int]:
+    """Return the scheme/host/port tuple used to key pooled connections."""
     return (target.scheme, target.hostname, target.port)
 
 
 def _origin_to_string(origin: tuple[str, str, int]) -> str:
+    """Render an origin tuple for safe policy-error details."""
     scheme, hostname, port = origin
     return f"{scheme}://{hostname}:{port}"
 
 
 def _redirect_key(target: HTTPSRequestTarget) -> tuple[str, str, int, str, str]:
+    """Return the normalized identity used for redirect-loop detection."""
     return (target.scheme, target.hostname, target.port, target.path, target.query)
 
 
 def _redirect_location(headers: tuple[tuple[str, str], ...]) -> str | None:
+    """Extract one unambiguous Location header from a response."""
     redirect_locations = [value.strip() for name, value in headers if name.lower() == "location"]
     if not redirect_locations:
         return None
@@ -114,6 +126,7 @@ def _redirect_location(headers: tuple[tuple[str, str], ...]) -> str | None:
 
 
 def _redirect_target(current_target: HTTPSRequestTarget, location: str) -> HTTPSRequestTarget:
+    """Resolve and parse a redirect location relative to the current target."""
     return parse_https_url(urljoin(_absolute_url_for_target(current_target), location))
 
 
@@ -179,6 +192,7 @@ class _ConnectionPool:
     """Manage idle HTTP connections without owning request policy."""
 
     def __init__(self) -> None:
+        """Create an empty pool of idle connections."""
         self._idle_connections: dict[tuple[str, str, int], list[_PooledConnection]] = {}
 
     def acquire(
@@ -187,6 +201,7 @@ class _ConnectionPool:
         addresses: tuple[ResolvedAddress, ...] | None,
         timeout: float,
     ) -> _PooledConnection | None:
+        """Acquire a reusable connection matching the target and addresses."""
         self._expire_idle_connections()
         origin = _origin_for_target(target)
         pooled_connections = self._idle_connections.get(origin)
@@ -213,6 +228,7 @@ class _ConnectionPool:
         return None
 
     def release(self, pooled_connection: _PooledConnection) -> None:
+        """Return a reusable connection to the bounded idle pool."""
         if pooled_connection.connection.sock is None:
             pooled_connection.connection.close()
             return
@@ -222,12 +238,14 @@ class _ConnectionPool:
         self._evict_excess_connections()
 
     def close(self) -> None:
+        """Close and remove every idle connection in the pool."""
         idle_connections = tuple(connection for connections in self._idle_connections.values() for connection in connections)
         self._idle_connections.clear()
         for pooled_connection in idle_connections:
             pooled_connection.connection.close()
 
     def _expire_idle_connections(self) -> None:
+        """Discard idle or already-closed connections past their expiry."""
         cutoff = time.monotonic() - _IDLE_CONNECTION_TIMEOUT_SECONDS
         for origin, pooled_connections in tuple(self._idle_connections.items()):
             retained_connections: list[_PooledConnection] = []
@@ -242,6 +260,7 @@ class _ConnectionPool:
                 self._idle_connections.pop(origin, None)
 
     def _evict_excess_connections(self) -> None:
+        """Evict the oldest idle connections above the global pool limit."""
         idle_connections = [connection for connections in self._idle_connections.values() for connection in connections]
         excess_count = len(idle_connections) - _MAX_IDLE_CONNECTIONS
         if excess_count <= 0:
@@ -256,7 +275,38 @@ class _ConnectionPool:
 
 
 class SafeHTTPSClient:
-    """Send HTTPS requests to DNS-pinned, globally routable targets."""
+    """Send policy-enforced HTTPS requests to caller-controlled targets.
+
+    The client parses and validates each target, resolves hostnames before a
+    new connection, validates every resolver answer, connects directly to a
+    validated numeric address, and verifies TLS against the logical
+    hostname. It owns a bounded idle keep-alive pool and can optionally
+    revalidate DNS before reusing a pooled connection.
+
+    Use this class for complete HTTPS exchanges. Use :func:`parse_https_url`,
+    :func:`validate`, or :func:`validate_target` when a caller needs a
+    validation result without making a request.
+
+    Args:
+        resolver: Optional :class:`AddressResolver` implementation. If omitted,
+            :class:`SystemAddressResolver` is used.
+        connector: Optional :class:`AddressConnector` implementation. If
+            omitted, :class:`SocketAddressConnector` is used.
+        ssl_context: Optional verified TLS context. Supplied contexts must
+            require certificate verification, hostname checking, and TLS 1.2
+            or newer.
+        revalidate_dns_on_reuse: Resolve and validate the current answers
+            before reusing an idle connection when ``True``. The default
+            reuses a still-live pooled connection without another lookup.
+        max_connection_attempts: Maximum number of validated addresses tried
+            for one new connection, defaulting to ``4``.
+        allowed_hosts: Optional exact allowlist of normalized hostnames or IP
+            literals applied to the initial target and every redirect target.
+
+    Raises:
+        HTTPSPolicyError: If client configuration or the TLS context is
+            invalid.
+    """
 
     def __init__(
         self,
@@ -290,7 +340,36 @@ class SafeHTTPSClient:
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         redirect_policy: HTTPSRedirectPolicy | None = None,
     ) -> HTTPSResponse:
-        """Send one validated HTTPS request and fully read its response."""
+        """Send one validated HTTPS request and fully read its response.
+
+        A string target is parsed with :func:`parse_https_url`; an existing
+        :class:`HTTPSRequestTarget` is revalidated before network access.
+        Headers, method, body, timeout, response size, and redirect options
+        are validated before opening a socket. Redirects are disabled unless
+        ``redirect_policy.follow_redirects`` is true.
+
+        Args:
+            method: An :class:`HTTPMethod` value or a valid HTTP method token.
+            target: An absolute HTTPS URL or a pre-parsed request target.
+            headers: Optional ASCII request headers. Header names are unique
+                case-insensitively and ``Host`` is managed by the client.
+            body: Optional UTF-8 string or bytes-like request body.
+            timeout: Positive socket and HTTP timeout in seconds.
+            max_response_bytes: Positive response-body size limit. The body is
+                read at most one byte beyond this limit to detect overflow.
+            redirect_policy: Optional redirect configuration. Redirects remain
+                disabled when omitted.
+
+        Returns:
+            An :class:`HTTPSResponse` containing the status, headers, and
+            fully read bounded body.
+
+        Raises:
+            HTTPSPolicyError: If request arguments, the target, or redirect
+                policy violates the HTTPS policy.
+            HTTPSTransportError: If DNS, connection, TLS, HTTP, redirect, or
+                response-body processing fails.
+        """
         options = self._prepare_request(
             method,
             target,
@@ -311,6 +390,15 @@ class SafeHTTPSClient:
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         redirect_policy: HTTPSRedirectPolicy | None = None,
     ) -> HTTPSResponse:
+        """Send a GET request with the shared client policy.
+
+        Args:
+            target: An HTTPS URL or :class:`HTTPSRequestTarget`.
+            headers: Optional validated request headers.
+            timeout: Positive socket and HTTP timeout in seconds.
+            max_response_bytes: Positive response-body size limit.
+            redirect_policy: Optional redirect configuration.
+        """
         return self.request(
             HTTPMethod.GET,
             target,
@@ -330,6 +418,16 @@ class SafeHTTPSClient:
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         redirect_policy: HTTPSRedirectPolicy | None = None,
     ) -> HTTPSResponse:
+        """Send a POST request with an optional body.
+
+        Args:
+            target: An HTTPS URL or :class:`HTTPSRequestTarget`.
+            headers: Optional validated request headers.
+            body: Optional UTF-8 string or bytes-like request body.
+            timeout: Positive socket and HTTP timeout in seconds.
+            max_response_bytes: Positive response-body size limit.
+            redirect_policy: Optional redirect configuration.
+        """
         return self.request(
             HTTPMethod.POST,
             target,
@@ -350,6 +448,10 @@ class SafeHTTPSClient:
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         redirect_policy: HTTPSRedirectPolicy | None = None,
     ) -> HTTPSResponse:
+        """Send a PUT request with an optional body.
+
+        Arguments have the same meaning as :meth:`post`.
+        """
         return self.request(
             HTTPMethod.PUT,
             target,
@@ -370,6 +472,10 @@ class SafeHTTPSClient:
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         redirect_policy: HTTPSRedirectPolicy | None = None,
     ) -> HTTPSResponse:
+        """Send a PATCH request with an optional body.
+
+        Arguments have the same meaning as :meth:`post`.
+        """
         return self.request(
             HTTPMethod.PATCH,
             target,
@@ -390,6 +496,10 @@ class SafeHTTPSClient:
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         redirect_policy: HTTPSRedirectPolicy | None = None,
     ) -> HTTPSResponse:
+        """Send a DELETE request with an optional body.
+
+        Arguments have the same meaning as :meth:`post`.
+        """
         return self.request(
             HTTPMethod.DELETE,
             target,
@@ -409,6 +519,15 @@ class SafeHTTPSClient:
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         redirect_policy: HTTPSRedirectPolicy | None = None,
     ) -> HTTPSResponse:
+        """Send a HEAD request without a request body.
+
+        Args:
+            target: An HTTPS URL or :class:`HTTPSRequestTarget`.
+            headers: Optional validated request headers.
+            timeout: Positive socket and HTTP timeout in seconds.
+            max_response_bytes: Positive response-body size limit.
+            redirect_policy: Optional redirect configuration.
+        """
         return self.request(
             HTTPMethod.HEAD,
             target,
@@ -427,6 +546,10 @@ class SafeHTTPSClient:
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         redirect_policy: HTTPSRedirectPolicy | None = None,
     ) -> HTTPSResponse:
+        """Send an OPTIONS request.
+
+        Arguments have the same meaning as :meth:`get`.
+        """
         return self.request(
             HTTPMethod.OPTIONS,
             target,
@@ -566,7 +689,11 @@ class SafeHTTPSClient:
         return _RedirectRequest(next_method, next_target, next_headers, next_body)
 
     def close(self) -> None:
-        """Close all idle connections owned by this client."""
+        """Close all idle connections owned by this client.
+
+        Active requests are not interrupted. Call this method when the client
+        is no longer needed, or use the client as a context manager.
+        """
 
         self._connection_pool.close()
 
