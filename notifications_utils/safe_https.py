@@ -57,7 +57,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
-from typing import Iterable, Mapping, Protocol, TypeAlias
+from typing import Callable, Iterable, Mapping, Protocol, TypeAlias
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import certifi
@@ -131,6 +131,15 @@ _SENSITIVE_CROSS_ORIGIN_HEADERS = frozenset({"authorization", "proxy-authorizati
 _BODY_FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
 _UNSUPPORTED_FAMILY = "unsupported_family"
 _FAMILY_MISMATCH = "family_mismatch"
+_SCOPED_ADDRESS = "scoped_address"
+_SPECIAL_USE_ADDRESS = "special_use"
+_MULTICAST_ADDRESS = "multicast"
+_LOOPBACK_ADDRESS = "loopback"
+_LINK_LOCAL_ADDRESS = "link_local"
+_UNSPECIFIED_ADDRESS = "unspecified"
+_RESERVED_ADDRESS = "reserved"
+_PRIVATE_ADDRESS = "private"
+_INVALID_CONNECTED_PEER_REASON = "invalid_connected_peer"
 _MALFORMED_RECORD_REASONS = frozenset({_UNSUPPORTED_FAMILY, _FAMILY_MISMATCH, INVALID_PORT})
 _METADATA_NETWORKS: tuple[_IPNetwork, ...] = (
     ipaddress.ip_network("100.100.100.200/32"),
@@ -465,6 +474,29 @@ def _normalize_allowed_hosts(allowed_hosts: Iterable[str] | None) -> frozenset[s
     return frozenset(normalized_hosts)
 
 
+def _validate_target_path_and_query(path: str, query: str) -> None:
+    if not path.startswith("/") or "?" in path or "#" in path or "#" in query:
+        raise _policy_error(INVALID_URL)
+    _validate_percent_encoding(path)
+    _validate_percent_encoding(query)
+
+
+def _validate_target_components(
+    hostname: str,
+    path: str,
+    query: str,
+    *,
+    bracketed_hostname: bool,
+    require_ascii_hostname: bool,
+) -> IPAddress | None:
+    _validate_url_characters(hostname + path + query)
+    if require_ascii_hostname:
+        _require_ascii(AMBIGUOUS_ENCODING, hostname)
+    _require_ascii(AMBIGUOUS_ENCODING, path, query)
+    _validate_target_path_and_query(path, query)
+    return _validate_hostname(hostname, bracketed=bracketed_hostname)
+
+
 def parse_https_url(url: str) -> HTTPSRequestTarget:
     """Parse and normalize an HTTPS URL without performing DNS resolution.
 
@@ -513,13 +545,14 @@ def parse_https_url(url: str) -> HTTPSRequestTarget:
         raise _policy_error(INVALID_HOST)
 
     port, explicit_port = _parse_port(parsed.netloc)
-    ip_address = _validate_hostname(hostname, bracketed=parsed.netloc.startswith("["))
     path = parsed.path or "/"
-    if not path.startswith("/"):
-        raise _policy_error(INVALID_URL)
-    _require_ascii(AMBIGUOUS_ENCODING, path, parsed.query)
-    _validate_percent_encoding(path)
-    _validate_percent_encoding(parsed.query)
+    ip_address = _validate_target_components(
+        hostname,
+        path,
+        parsed.query,
+        bracketed_hostname=parsed.netloc.startswith("["),
+        require_ascii_hostname=False,
+    )
 
     target = HTTPSRequestTarget(
         hostname=hostname.lower(),
@@ -600,6 +633,32 @@ def _in_any_network(address: IPAddress, networks: Iterable[_IPNetwork]) -> bool:
     return any(address in network for network in networks if address.version == network.version)
 
 
+_ADDRESS_REASON_CHECKS: tuple[tuple[str, Callable[[ResolvedAddress], bool]], ...] = (
+    (
+        IPV4_MAPPED_IPV6,
+        lambda candidate: isinstance(candidate.address, ipaddress.IPv6Address) and candidate.address.ipv4_mapped is not None,
+    ),
+    (
+        _SCOPED_ADDRESS,
+        lambda candidate: isinstance(candidate.address, ipaddress.IPv6Address) and bool(candidate.scope_id),
+    ),
+    (
+        METADATA_ADDRESS,
+        lambda candidate: _in_any_network(candidate.address, _METADATA_NETWORKS),
+    ),
+    (
+        _SPECIAL_USE_ADDRESS,
+        lambda candidate: _in_any_network(candidate.address, _SPECIAL_USE_NETWORKS),
+    ),
+    (_MULTICAST_ADDRESS, lambda candidate: candidate.address.is_multicast),
+    (_LOOPBACK_ADDRESS, lambda candidate: candidate.address.is_loopback),
+    (_LINK_LOCAL_ADDRESS, lambda candidate: candidate.address.is_link_local),
+    (_UNSPECIFIED_ADDRESS, lambda candidate: candidate.address.is_unspecified),
+    (_RESERVED_ADDRESS, lambda candidate: candidate.address.is_reserved),
+    (_PRIVATE_ADDRESS, lambda candidate: candidate.address.is_private),
+)
+
+
 def _address_reason(address: ResolvedAddress) -> str | None:
     expected_type: type[IPAddress]
     if address.family == socket.AF_INET:
@@ -612,27 +671,9 @@ def _address_reason(address: ResolvedAddress) -> str | None:
         return _FAMILY_MISMATCH
     if not _is_valid_port(address.port):
         return INVALID_PORT
-    if isinstance(address.address, ipaddress.IPv6Address):
-        if address.address.ipv4_mapped is not None:
-            return IPV4_MAPPED_IPV6
-        if address.scope_id:
-            return "scoped_address"
-    if _in_any_network(address.address, _METADATA_NETWORKS):
-        return METADATA_ADDRESS
-    if _in_any_network(address.address, _SPECIAL_USE_NETWORKS):
-        return "special_use"
-    if address.address.is_multicast:
-        return "multicast"
-    if address.address.is_loopback:
-        return "loopback"
-    if address.address.is_link_local:
-        return "link_local"
-    if address.address.is_unspecified:
-        return "unspecified"
-    if address.address.is_reserved:
-        return "reserved"
-    if address.address.is_private:
-        return "private"
+    for reason, check in _ADDRESS_REASON_CHECKS:
+        if check(address):
+            return reason
     if not address.address.is_global:
         return UNSAFE_ADDRESS
     return None
@@ -797,6 +838,24 @@ class SystemAddressResolver:
         return unique_addresses
 
 
+def _invalid_connected_peer_error() -> HTTPSTransportError:
+    return HTTPSTransportError(
+        HTTP_IO_FAILED,
+        retryable=False,
+        details={"reason": _INVALID_CONNECTED_PEER_REASON},
+    )
+
+
+def _parse_connected_peer(peer: object) -> tuple[IPAddress, int]:
+    if not isinstance(peer, tuple) or len(peer) < 2 or not isinstance(peer[0], str) or not _is_valid_port(peer[1]):
+        raise _invalid_connected_peer_error()
+    try:
+        peer_address = ipaddress.ip_address(peer[0])
+    except ValueError:
+        raise _invalid_connected_peer_error() from None
+    return peer_address, peer[1]
+
+
 class SocketAddressConnector:
     """Open a TCP socket to a validated numeric address without proxy handling."""
 
@@ -807,22 +866,7 @@ class SocketAddressConnector:
             connected_socket = socket.socket(address.family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
             connected_socket.settimeout(timeout)
             connected_socket.connect(address.sockaddr)
-            peer = connected_socket.getpeername()
-            if not isinstance(peer, tuple) or len(peer) < 2 or not isinstance(peer[0], str) or not _is_valid_port(peer[1]):
-                raise HTTPSTransportError(
-                    HTTP_IO_FAILED,
-                    retryable=False,
-                    details={"reason": "invalid_connected_peer"},
-                )
-            try:
-                peer_address = ipaddress.ip_address(peer[0])
-            except ValueError:
-                raise HTTPSTransportError(
-                    HTTP_IO_FAILED,
-                    retryable=False,
-                    details={"reason": "invalid_connected_peer"},
-                ) from None
-            peer_port = peer[1]
+            peer_address, peer_port = _parse_connected_peer(connected_socket.getpeername())
             if peer_address != address.address or peer_port != address.port:
                 raise HTTPSTransportError(
                     PEER_ADDRESS_MISMATCH,
@@ -854,8 +898,12 @@ def _default_ssl_context() -> ssl.SSLContext:
 
 
 def _validate_ssl_context(context: object) -> None:
-    if isinstance(context, ssl.SSLContext) and (
-        context.minimum_version < ssl.TLSVersion.TLSv1_2 or context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname
+    if not isinstance(context, ssl.SSLContext):
+        return
+    if (
+        context.minimum_version < ssl.TLSVersion.TLSv1_2
+        or context.verify_mode != ssl.CERT_REQUIRED
+        or not context.check_hostname
     ):
         raise _policy_error(INSECURE_TLS_CONTEXT)
 
@@ -1048,13 +1096,13 @@ def _validate_target(
     if target.port != _DEFAULT_HTTPS_PORT and not target.explicit_port:
         raise _policy_error(INVALID_URL)
     _validate_url_length(len(_absolute_url_for_target(target)))
-    _validate_url_characters(target.hostname + target.path + target.query)
-    _require_ascii(AMBIGUOUS_ENCODING, target.hostname, target.path, target.query)
-    if not target.path.startswith("/") or "?" in target.path or "#" in target.path or "#" in target.query:
-        raise _policy_error(INVALID_URL)
-    _validate_percent_encoding(target.path)
-    _validate_percent_encoding(target.query)
-    hostname_ip_address = _validate_hostname(target.hostname, bracketed=":" in target.hostname)
+    hostname_ip_address = _validate_target_components(
+        target.hostname,
+        target.path,
+        target.query,
+        bracketed_hostname=":" in target.hostname,
+        require_ascii_hostname=True,
+    )
     if hostname_ip_address != target.ip_address:
         raise _policy_error(INVALID_HOST)
     normalized_hostname = str(hostname_ip_address) if hostname_ip_address is not None else target.hostname.lower()
@@ -1100,6 +1148,17 @@ class _RedirectRequest:
     target: HTTPSRequestTarget
     headers: Mapping[str, str]
     body: bytes | None
+
+
+@dataclass(slots=True)
+class _RedirectState:
+    """Mutable redirect-loop state for request execution."""
+
+    method: str
+    target: HTTPSRequestTarget
+    headers: Mapping[str, str]
+    body: bytes | None
+    redirects_followed: int = 0
 
 
 @dataclass(slots=True)
@@ -1209,7 +1268,7 @@ class SafeHTTPSClient:
         _validate_max_connection_attempts(max_connection_attempts)
         self.resolver = resolver if resolver is not None else SystemAddressResolver()
         self.connector = connector if connector is not None else SocketAddressConnector()
-        self.ssl_context = ssl_context or _default_ssl_context()
+        self.ssl_context = _default_ssl_context() if ssl_context is None else ssl_context
         self.revalidate_dns_on_reuse = revalidate_dns_on_reuse
         self.max_connection_attempts = max_connection_attempts
         self.allowed_hosts = _normalize_allowed_hosts(allowed_hosts)
@@ -1458,19 +1517,20 @@ class SafeHTTPSClient:
         )
 
     def _request_with_redirects(self, options: _RequestOptions) -> HTTPSResponse:
-        current_method = options.method
-        current_target = options.target
-        current_headers = options.headers
-        current_body = options.body
-        redirects_followed = 0
-        visited_redirects = {_redirect_key(current_target)}
+        state = _RedirectState(
+            method=options.method,
+            target=options.target,
+            headers=options.headers,
+            body=options.body,
+        )
+        visited_redirects = {_redirect_key(state.target)}
 
         while True:
             prepared = _PreparedRequest(
-                method=current_method,
-                target=current_target,
-                headers=_headers_with_host(current_headers, current_target.host_header),
-                body=current_body,
+                method=state.method,
+                target=state.target,
+                headers=_headers_with_host(state.headers, state.target.host_header),
+                body=state.body,
                 timeout=options.timeout,
                 max_response_bytes=options.max_response_bytes,
             )
@@ -1479,12 +1539,12 @@ class SafeHTTPSClient:
                 return response
 
             redirect_request = self._prepare_redirect_request(
-                current_method=current_method,
-                current_target=current_target,
-                current_headers=current_headers,
-                current_body=current_body,
+                current_method=state.method,
+                current_target=state.target,
+                current_headers=state.headers,
+                current_body=state.body,
                 response=response,
-                redirects_followed=redirects_followed,
+                redirects_followed=state.redirects_followed,
                 max_redirects=options.max_redirects,
                 visited_redirects=visited_redirects,
                 allow_cross_origin_redirects=options.allow_cross_origin_redirects,
@@ -1492,11 +1552,11 @@ class SafeHTTPSClient:
             if redirect_request is None:
                 return response
 
-            current_method = redirect_request.method
-            current_target = redirect_request.target
-            current_headers = redirect_request.headers
-            current_body = redirect_request.body
-            redirects_followed += 1
+            state.method = redirect_request.method
+            state.target = redirect_request.target
+            state.headers = redirect_request.headers
+            state.body = redirect_request.body
+            state.redirects_followed += 1
 
     def _prepare_redirect_request(
         self,

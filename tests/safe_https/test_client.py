@@ -169,7 +169,32 @@ def test_socket_connector_connects_to_numeric_validated_sockaddr(monkeypatch):
     assert created[0].connected_to == ("93.184.216.34", 8443)
 
 
-def test_socket_connector_rejects_a_peer_address_mismatch(monkeypatch):
+@pytest.mark.parametrize(
+    ("address", "peer", "details"),
+    [
+        (
+            ResolvedAddress.from_ip("93.184.216.34"),
+            ("93.184.216.35", 443),
+            {
+                "actual_address": "93.184.216.35",
+                "expected_address": "93.184.216.34",
+                "actual_port": 443,
+                "expected_port": 443,
+            },
+        ),
+        (
+            ResolvedAddress.from_ip("93.184.216.34", 8443),
+            ("93.184.216.34", 443),
+            {
+                "actual_address": "93.184.216.34",
+                "expected_address": "93.184.216.34",
+                "actual_port": 443,
+                "expected_port": 8443,
+            },
+        ),
+    ],
+)
+def test_socket_connector_rejects_peer_mismatch(monkeypatch, address, peer, details):
     created = []
 
     class RewritingSocket:
@@ -184,7 +209,48 @@ def test_socket_connector_rejects_a_peer_address_mismatch(monkeypatch):
             pass
 
         def getpeername(self):
-            return ("93.184.216.35", 443)
+            return peer
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(safe_https.socket, "socket", RewritingSocket)
+
+    with pytest.raises(HTTPSTransportError) as error:
+        SocketAddressConnector().connect(address, 2.5)
+
+    assert error.value.code == PEER_ADDRESS_MISMATCH
+    assert error.value.retryable is False
+    assert error.value.details == details
+    assert created[0].closed is True
+
+
+@pytest.mark.parametrize(
+    "peer",
+    [
+        ("93.184.216.34", "443"),
+        ("not-an-ip", 443),
+        ("93.184.216.34", 0),
+        ("93.184.216.34", True),
+        (),
+    ],
+)
+def test_socket_connector_rejects_invalid_connected_peer(monkeypatch, peer):
+    created = []
+
+    class RewritingSocket:
+        def __init__(self, *args):
+            self.closed = False
+            created.append(self)
+
+        def settimeout(self, timeout):
+            pass
+
+        def connect(self, sockaddr):
+            pass
+
+        def getpeername(self):
+            return peer
 
         def close(self):
             self.closed = True
@@ -194,49 +260,9 @@ def test_socket_connector_rejects_a_peer_address_mismatch(monkeypatch):
     with pytest.raises(HTTPSTransportError) as error:
         SocketAddressConnector().connect(ResolvedAddress.from_ip("93.184.216.34"), 2.5)
 
-    assert error.value.code == PEER_ADDRESS_MISMATCH
+    assert error.value.code == HTTP_IO_FAILED
     assert error.value.retryable is False
-    assert error.value.details == {
-        "actual_address": "93.184.216.35",
-        "expected_address": "93.184.216.34",
-        "actual_port": 443,
-        "expected_port": 443,
-    }
-    assert created[0].closed is True
-
-
-def test_socket_connector_rejects_a_peer_port_mismatch(monkeypatch):
-    created = []
-
-    class RewritingSocket:
-        def __init__(self, *args):
-            self.closed = False
-            created.append(self)
-
-        def settimeout(self, timeout):
-            pass
-
-        def connect(self, sockaddr):
-            pass
-
-        def getpeername(self):
-            return ("93.184.216.34", 443)
-
-        def close(self):
-            self.closed = True
-
-    monkeypatch.setattr(safe_https.socket, "socket", RewritingSocket)
-
-    with pytest.raises(HTTPSTransportError) as error:
-        SocketAddressConnector().connect(ResolvedAddress.from_ip("93.184.216.34", 8443), 2.5)
-
-    assert error.value.code == PEER_ADDRESS_MISMATCH
-    assert error.value.details == {
-        "actual_address": "93.184.216.34",
-        "expected_address": "93.184.216.34",
-        "actual_port": 443,
-        "expected_port": 8443,
-    }
+    assert error.value.details == {"reason": "invalid_connected_peer"}
     assert created[0].closed is True
 
 
