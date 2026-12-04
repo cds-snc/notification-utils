@@ -27,6 +27,9 @@ from .types import IPAddress, ResolvedAddress, _is_valid_port
 
 _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
+# Known cloud metadata or platform endpoints. These receive the specific
+# METADATA_ADDRESS error because reaching them can expose instance identity,
+# temporary credentials, or other provider-controlled metadata.
 _METADATA_NETWORKS: tuple[_IPNetwork, ...] = (
     # Alibaba Cloud instance metadata service.
     ipaddress.ip_network("100.100.100.200/32"),
@@ -41,6 +44,11 @@ _METADATA_NETWORKS: tuple[_IPNetwork, ...] = (
     # AWS EC2 instance metadata service over IPv6.
     ipaddress.ip_network("fd00:ec2::254/128"),
 )
+
+# General special-use and non-global ranges. These are blocked independently
+# of metadata concerns because they are private, link-local, shared,
+# documentation-only, protocol-reserved, or otherwise not safe public
+# unicast destinations for caller-controlled requests.
 _SPECIAL_USE_NETWORKS: tuple[_IPNetwork, ...] = (
     # Unspecified addresses; they do not identify a routable destination.
     ipaddress.ip_network("0.0.0.0/8"),
@@ -50,7 +58,7 @@ _SPECIAL_USE_NETWORKS: tuple[_IPNetwork, ...] = (
     ipaddress.ip_network("100.64.0.0/10"),
     # IPv4 loopback; a request would target the local process or host.
     ipaddress.ip_network("127.0.0.0/8"),
-    # IPv4 link-local space, including common metadata-service addressing.
+    # IPv4 link-local space; metadata endpoints are listed separately above.
     ipaddress.ip_network("169.254.0.0/16"),
     # RFC 1918 private IPv4 space; it can identify internal services.
     ipaddress.ip_network("172.16.0.0/12"),
@@ -139,6 +147,8 @@ _ADDRESS_REASON_CHECKS: tuple[tuple[str, Callable[[ResolvedAddress], bool]], ...
         _SCOPED_ADDRESS,
         lambda candidate: isinstance(candidate.address, ipaddress.IPv6Address) and bool(candidate.scope_id),
     ),
+    # Known provider endpoints are classified specifically before the broader
+    # special-use/non-global checks below.
     (
         METADATA_ADDRESS,
         lambda candidate: _in_any_network(candidate.address, _METADATA_NETWORKS),
