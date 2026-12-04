@@ -1,5 +1,12 @@
 """Secure, policy-enforced HTTPS requests for caller-controlled destinations.
 
+This module is intended to protect caller-controlled outbound requests from
+server-side request forgery (SSRF), including DNS-rebinding SSRF. A URL check
+is not sufficient if the approved hostname is later handed to an HTTP client
+that resolves it again: the second lookup may point at a private, loopback,
+link-local, or cloud-metadata address. This transport preserves the validated
+numeric address through the connection boundary instead.
+
 The public functional API consists of :func:`parse_https_url`,
 :func:`validate`, :func:`validate_target`, :func:`validate_address`, and
 :func:`validate_resolved_addresses`. Use ``parse_https_url`` to validate and
@@ -49,6 +56,11 @@ URL policy produces a normalized target, address policy validates resolver
 answers, the connector opens a numeric socket, and the client performs the
 HTTPS exchange. Consumers should import the supported API from this module;
 the implementation modules are private.
+
+The guarantee applies to requests made through this module only. It is not a
+replacement for network egress controls and does not protect requests made
+through ``requests``, ``urllib3``, proxy infrastructure, or other HTTP
+clients.
 """
 
 from __future__ import annotations

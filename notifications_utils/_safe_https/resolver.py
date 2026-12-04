@@ -118,7 +118,7 @@ def validate(
     resolver: AddressResolver | None = None,
     allowed_hosts: Iterable[str] | None = None,
 ) -> HTTPSRequestTarget:
-    """Validate an HTTPS URL and its current resolved addresses.
+    """Perform an SSRF preflight check for an HTTPS URL and its addresses.
 
     The URL is parsed and normalized first. Hostname targets are resolved and
     every answer is checked against the outbound address policy. IP literals

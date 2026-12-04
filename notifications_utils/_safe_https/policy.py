@@ -210,7 +210,12 @@ def _validate_target_components(
 
 
 def parse_https_url(url: str) -> HTTPSRequestTarget:
-    """Parse and normalize an HTTPS URL without performing DNS resolution."""
+    """Parse and normalize an HTTPS URL for SSRF-safe request handling.
+
+    This is the syntax and target stage of the SSRF boundary. It validates the
+    scheme, authority, hostname, port, path, query, encoding, and literal
+    address without resolving a hostname or opening a connection.
+    """
 
     if not isinstance(url, str) or not url:
         raise _policy_error(INVALID_URL)
@@ -301,7 +306,12 @@ def validate_target(
     *,
     allowed_hosts: Iterable[str] | None = None,
 ) -> HTTPSRequestTarget:
-    """Validate a prebuilt HTTPS request target without DNS or transport I/O."""
+    """Validate a prebuilt target without DNS or transport I/O.
+
+    This is useful when an application retains a parsed target between an
+    SSRF preflight step and request construction. It rechecks the structure,
+    literal-address policy, and optional exact host allowlist.
+    """
 
     return _validate_target(target, _normalize_allowed_hosts(allowed_hosts))
 

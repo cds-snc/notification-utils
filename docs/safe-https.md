@@ -2,6 +2,39 @@
 
 The safe HTTPS API in `notifications-utils` is framework-neutral and is intended for caller-controlled outbound HTTPS requests, including user-configured callbacks. The released API is available in version `54.3.0`.
 
+## SSRF protection
+
+This module is intended to protect caller-controlled HTTPS requests from
+server-side request forgery (SSRF), including DNS-rebinding attacks.
+
+A vulnerable pattern is:
+
+```text
+validate URL -> resolve and approve an address -> give the original hostname to another HTTP client
+```
+
+The final client call can resolve the hostname again. If the DNS answer changes
+between those steps, the request may reach a private service, loopback
+address, link-local service, or cloud metadata endpoint instead of the address
+that was validated.
+
+`safe_https` keeps the security decision at the connection boundary:
+
+```text
+URL policy -> DNS resolution -> complete address validation -> numeric connection -> TLS/HTTP
+```
+
+The client validates every resolver answer, connects directly to a validated
+numeric address, and still verifies TLS against the original hostname for SNI
+and certificate validation. Redirect targets repeat the same policy checks.
+
+This protection applies only to requests made through `SafeHTTPSClient` or
+the lower-level functions in this module. It is not a replacement for network
+egress controls and does not protect requests made through `requests`,
+`urllib3`, proxy infrastructure, or other HTTP clients. The repository has
+other `requests`-based integrations; they are outside this module's SSRF
+guarantee.
+
 ## Public API
 
 Import the shared policy and transport directly from `notifications_utils.safe_https`:

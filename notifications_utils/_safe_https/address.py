@@ -188,7 +188,12 @@ def _address_reason(address: ResolvedAddress) -> str | None:
 
 
 def validate_address(address: ResolvedAddress) -> ResolvedAddress:
-    """Validate one resolved address against the outbound HTTPS policy."""
+    """Validate one address against the outbound SSRF policy.
+
+    Private, loopback, link-local, metadata, special-use, and otherwise
+    non-global destinations are rejected before a caller-controlled request
+    can connect to them.
+    """
 
     if not isinstance(address, ResolvedAddress):
         raise _policy_error(INVALID_RESOLVED_ADDRESS)
@@ -203,7 +208,12 @@ def validate_address(address: ResolvedAddress) -> ResolvedAddress:
 
 
 def validate_resolved_addresses(addresses: Iterable[ResolvedAddress]) -> tuple[ResolvedAddress, ...]:
-    """Validate all answers from one hostname resolution."""
+    """Validate every answer from one hostname resolution.
+
+    The complete answer set is checked to prevent DNS-rebinding SSRF. A mix
+    of safe and unsafe answers is rejected rather than reduced to the safe
+    subset.
+    """
 
     resolved_addresses = tuple(addresses)
     if not resolved_addresses:

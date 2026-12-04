@@ -91,7 +91,9 @@ class HTTPSPolicyError(HTTPSSecurityError):
 
     Policy errors always have ``category == "policy"`` and
     ``retryable is False``. The ``code`` and safe ``details`` fields identify
-    which input or policy rule rejected the operation.
+    which input or policy rule rejected the operation. In caller-controlled
+    request flows, ``unsafe_address``, ``metadata_address``, and related
+    codes identify SSRF policy refusals.
     """
 
     def __init__(self, code: str, *, details: Mapping[str, object] | None = None) -> None:

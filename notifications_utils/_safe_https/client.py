@@ -277,6 +277,11 @@ class _ConnectionPool:
 class SafeHTTPSClient:
     """Send policy-enforced HTTPS requests to caller-controlled targets.
 
+    This client is the primary SSRF-protection boundary for complete HTTPS
+    exchanges. It preserves the address decisions made during validation
+    instead of passing the original hostname to another client for a second
+    DNS lookup.
+
     The client parses and validates each target, resolves hostnames before a
     new connection, validates every resolver answer, connects directly to a
     validated numeric address, and verifies TLS against the logical
@@ -341,6 +346,11 @@ class SafeHTTPSClient:
         redirect_policy: HTTPSRedirectPolicy | None = None,
     ) -> HTTPSResponse:
         """Send one validated HTTPS request and fully read its response.
+
+        This request path protects against DNS-rebinding SSRF by validating
+        every resolver answer and connecting to a validated numeric address.
+        TLS still verifies the original logical hostname, preserving SNI and
+        certificate validation.
 
         A string target is parsed with :func:`parse_https_url`; an existing
         :class:`HTTPSRequestTarget` is revalidated before network access.
