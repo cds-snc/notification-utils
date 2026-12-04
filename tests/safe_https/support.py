@@ -4,8 +4,8 @@ import socket
 import ssl
 from typing import NamedTuple, cast
 
-import notifications_utils.safe_https as safe_https
 import pytest
+from notifications_utils import safe_https
 from notifications_utils.safe_https import HTTPSRedirectPolicy, ResolvedAddress, SafeHTTPSClient
 
 

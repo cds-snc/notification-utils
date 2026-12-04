@@ -1,28 +1,17 @@
-# ruff: noqa: F401
 import dataclasses
-import http.client
-import io
 import ipaddress
 import socket
-import ssl
-from typing import NamedTuple, cast
+from typing import cast
 
-import notifications_utils.safe_https as safe_https
 import pytest
+from notifications_utils import safe_https
 from notifications_utils.safe_https import (
     AMBIGUOUS_ENCODING,
-    CONNECTION_FAILED,
-    CONNECTION_TIMEOUT,
-    CROSS_ORIGIN_REDIRECT,
     DNS_NO_ADDRESSES,
     DNS_RESOLUTION_FAILED,
     FRAGMENT_NOT_ALLOWED,
     HOST_HEADER_NOT_ALLOWED,
     HOST_NOT_ALLOWED,
-    HTTP_IO_FAILED,
-    HTTP_PROTOCOL_FAILED,
-    HTTP_TIMEOUT,
-    INSECURE_TLS_CONTEXT,
     INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS,
     INVALID_ALLOWED_HOSTS,
     INVALID_BODY,
@@ -32,9 +21,9 @@ from notifications_utils.safe_https import (
     INVALID_MAX_CONNECTION_ATTEMPTS,
     INVALID_MAX_REDIRECTS,
     INVALID_MAX_RESPONSE_BYTES,
-    INVALID_REDIRECT_POLICY,
     INVALID_METHOD,
     INVALID_PORT,
+    INVALID_REDIRECT_POLICY,
     INVALID_RESOLVED_ADDRESS,
     INVALID_REVALIDATE_DNS_ON_REUSE,
     INVALID_TIMEOUT,
@@ -44,13 +33,6 @@ from notifications_utils.safe_https import (
     MIXED_DNS_ANSWERS,
     NO_ADDRESSES,
     NON_ASCII_HOSTNAME,
-    PEER_ADDRESS_MISMATCH,
-    REDIRECT_LIMIT_EXCEEDED,
-    REDIRECT_LOCATION_INVALID,
-    REDIRECT_LOOP,
-    RESPONSE_TOO_LARGE,
-    TLS_CERTIFICATE_FAILED,
-    TLS_FAILED,
     UNSAFE_ADDRESS,
     UNSUPPORTED_SCHEME,
     URL_TOO_LONG,
@@ -61,30 +43,17 @@ from notifications_utils.safe_https import (
     HTTPSTransportError,
     ResolvedAddress,
     SafeHTTPSClient,
-    SocketAddressConnector,
-    SystemAddressResolver,
     parse_https_url,
     validate,
-    validate_target,
     validate_address,
     validate_resolved_addresses,
+    validate_target,
 )
 
 from tests.safe_https.support import (
-    ALL_HEADER_NAME_CHARACTERS,
-    ALL_HEADER_VALUE_CHARACTERS,
     MAX_LENGTH_HOSTNAME,
-    ClientHarness,
-    FakeConnector,
-    FakeHTTPConnection,
-    FakeHTTPResponse,
     FakeResolver,
-    FakeTLSContext,
-    ScriptedConnector,
-    getaddrinfo_record,
     make_client,
-    make_real_response,
-    make_wire_client,
     redirect_policy,
 )
 
