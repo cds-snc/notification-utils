@@ -12,7 +12,7 @@ import ipaddress
 import socket
 from typing import Callable, Iterable
 
-from ._https_errors import (
+from .errors import (
     INVALID_PORT,
     INVALID_RESOLVED_ADDRESS,
     IPV4_MAPPED_IPV6,
@@ -23,7 +23,7 @@ from ._https_errors import (
     HTTPSPolicyError,
     _policy_error,
 )
-from ._https_types import IPAddress, ResolvedAddress, _is_valid_port
+from .types import IPAddress, ResolvedAddress, _is_valid_port
 
 _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 

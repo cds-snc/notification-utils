@@ -7,9 +7,9 @@ import socket
 import ssl
 from typing import NamedTuple, cast
 
-import notifications_utils._https_client as https_client
-import notifications_utils._https_connector as https_connector
-import notifications_utils._https_resolver as https_resolver
+import notifications_utils._safe_https.client as https_client
+import notifications_utils._safe_https.connector as https_connector
+import notifications_utils._safe_https.resolver as https_resolver
 import notifications_utils.safe_https as safe_https
 import pytest
 from notifications_utils.safe_https import (

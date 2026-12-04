@@ -16,13 +16,13 @@ from dataclasses import dataclass
 from typing import Iterable, Mapping
 from urllib.parse import urljoin
 
-from ._https_address import validate_address
-from ._https_connector import (
+from .address import validate_address
+from .connector import (
     SocketAddressConnector,
     _default_ssl_context,
     _validate_ssl_context,
 )
-from ._https_errors import (
+from .errors import (
     CONNECTION_FAILED,
     CONNECTION_TIMEOUT,
     CROSS_ORIGIN_REDIRECT,
@@ -39,7 +39,7 @@ from ._https_errors import (
     _policy_error,
     _transport_error,
 )
-from ._https_policy import (
+from .policy import (
     _DEFAULT_MAX_CONNECTION_ATTEMPTS,
     _DEFAULT_MAX_RESPONSE_BYTES,
     _DEFAULT_TIMEOUT_SECONDS,
@@ -61,8 +61,8 @@ from ._https_policy import (
     _validate_timeout,
     parse_https_url,
 )
-from ._https_resolver import SystemAddressResolver, _resolve_and_validate
-from ._https_types import (
+from .resolver import SystemAddressResolver, _resolve_and_validate
+from .types import (
     AddressConnector,
     AddressResolver,
     HTTPMethod,

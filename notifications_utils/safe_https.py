@@ -53,10 +53,10 @@ the implementation modules are private.
 
 from __future__ import annotations
 
-from ._https_address import validate_address, validate_resolved_addresses
-from ._https_client import SafeHTTPSClient
-from ._https_connector import SocketAddressConnector
-from ._https_errors import (
+from ._safe_https.address import validate_address, validate_resolved_addresses
+from ._safe_https.client import SafeHTTPSClient
+from ._safe_https.connector import SocketAddressConnector
+from ._safe_https.errors import (
     AMBIGUOUS_ENCODING,
     CONNECTION_FAILED,
     CONNECTION_TIMEOUT,
@@ -106,9 +106,9 @@ from ._https_errors import (
     HTTPSSecurityError,
     HTTPSTransportError,
 )
-from ._https_policy import parse_https_url, validate_target
-from ._https_resolver import SystemAddressResolver, validate
-from ._https_types import (
+from ._safe_https.policy import parse_https_url, validate_target
+from ._safe_https.resolver import SystemAddressResolver, validate
+from ._safe_https.types import (
     AddressConnector,
     AddressResolver,
     HTTPMethod,

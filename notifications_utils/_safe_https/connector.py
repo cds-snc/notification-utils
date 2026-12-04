@@ -14,8 +14,8 @@ import ssl
 
 import certifi
 
-from ._https_address import validate_address
-from ._https_errors import (
+from .address import validate_address
+from .errors import (
     CONNECTION_FAILED,
     CONNECTION_TIMEOUT,
     HTTP_IO_FAILED,
@@ -25,7 +25,7 @@ from ._https_errors import (
     _policy_error,
     _transport_error,
 )
-from ._https_types import AddressConnector, IPAddress, ResolvedAddress, _is_valid_port
+from .types import AddressConnector, IPAddress, ResolvedAddress, _is_valid_port
 
 _INVALID_CONNECTED_PEER_REASON = "invalid_connected_peer"
 

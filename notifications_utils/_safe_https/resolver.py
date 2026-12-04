@@ -11,16 +11,16 @@ from __future__ import annotations
 import socket
 from typing import Iterable
 
-from ._https_address import validate_resolved_addresses
-from ._https_errors import (
+from .address import validate_resolved_addresses
+from .errors import (
     DNS_NO_ADDRESSES,
     DNS_RESOLUTION_FAILED,
     HTTPSSecurityError,
     HTTPSTransportError,
     _transport_error,
 )
-from ._https_policy import _normalize_allowed_hosts, _validate_target, parse_https_url
-from ._https_types import AddressResolver, HTTPSRequestTarget, ResolvedAddress
+from .policy import _normalize_allowed_hosts, _validate_target, parse_https_url
+from .types import AddressResolver, HTTPSRequestTarget, ResolvedAddress
 
 
 def _resolved_address_from_record(family: int, sockaddr: object) -> ResolvedAddress | None:

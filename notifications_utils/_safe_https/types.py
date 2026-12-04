@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Iterable, Protocol, TypeAlias
 
-from ._https_errors import INVALID_PORT, INVALID_RESOLVED_ADDRESS, HTTPSPolicyError
+from .errors import INVALID_PORT, INVALID_RESOLVED_ADDRESS, HTTPSPolicyError
 
 IPAddress: TypeAlias = ipaddress.IPv4Address | ipaddress.IPv6Address
 SocketAddress: TypeAlias = tuple[str, int] | tuple[str, int, int, int]

@@ -4,7 +4,7 @@ import socket
 import ssl
 from typing import NamedTuple, cast
 
-import notifications_utils._https_client as https_client
+import notifications_utils._safe_https.client as https_client
 import pytest
 from notifications_utils.safe_https import HTTPSRedirectPolicy, ResolvedAddress, SafeHTTPSClient
 

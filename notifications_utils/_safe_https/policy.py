@@ -14,8 +14,8 @@ import re
 from typing import Iterable, Mapping
 from urllib.parse import urlsplit, urlunsplit
 
-from ._https_address import validate_address
-from ._https_errors import (
+from .address import validate_address
+from .errors import (
     AMBIGUOUS_ENCODING,
     FRAGMENT_NOT_ALLOWED,
     HOST_HEADER_NOT_ALLOWED,
@@ -42,7 +42,7 @@ from ._https_errors import (
     HTTPSPolicyError,
     _policy_error,
 )
-from ._https_types import HTTPMethod, HTTPSRedirectPolicy, HTTPSRequestTarget, ResolvedAddress, _is_valid_port
+from .types import HTTPMethod, HTTPSRedirectPolicy, HTTPSRequestTarget, ResolvedAddress, _is_valid_port
 
 _HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")

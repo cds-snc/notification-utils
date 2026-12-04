@@ -2,8 +2,8 @@ import dataclasses
 import ipaddress
 from typing import cast
 
-import notifications_utils._https_client as https_client
-import notifications_utils._https_resolver as https_resolver
+import notifications_utils._safe_https.client as https_client
+import notifications_utils._safe_https.resolver as https_resolver
 import pytest
 from notifications_utils import safe_https
 from notifications_utils.safe_https import (
