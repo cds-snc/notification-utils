@@ -28,47 +28,87 @@ from .types import IPAddress, ResolvedAddress, _is_valid_port
 _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 _METADATA_NETWORKS: tuple[_IPNetwork, ...] = (
+    # Alibaba Cloud instance metadata service.
     ipaddress.ip_network("100.100.100.200/32"),
+    # Azure platform virtual IP used for metadata, health, and infrastructure services.
     ipaddress.ip_network("168.63.129.16/32"),
+    # Cloud instance metadata services, including AWS, Azure, and GCP.
     ipaddress.ip_network("169.254.169.254/32"),
+    # AWS ECS task metadata endpoint.
     ipaddress.ip_network("169.254.170.2/32"),
+    # Cloud/platform metadata endpoint included in the provider denylist.
     ipaddress.ip_network("192.0.0.192/32"),
+    # AWS EC2 instance metadata service over IPv6.
     ipaddress.ip_network("fd00:ec2::254/128"),
 )
 _SPECIAL_USE_NETWORKS: tuple[_IPNetwork, ...] = (
+    # Unspecified addresses; they do not identify a routable destination.
     ipaddress.ip_network("0.0.0.0/8"),
+    # RFC 1918 private IPv4 space; it can identify internal services.
     ipaddress.ip_network("10.0.0.0/8"),
+    # RFC 6598 shared carrier-grade NAT space; it is not globally routable.
     ipaddress.ip_network("100.64.0.0/10"),
+    # IPv4 loopback; a request would target the local process or host.
     ipaddress.ip_network("127.0.0.0/8"),
+    # IPv4 link-local space, including common metadata-service addressing.
     ipaddress.ip_network("169.254.0.0/16"),
+    # RFC 1918 private IPv4 space; it can identify internal services.
     ipaddress.ip_network("172.16.0.0/12"),
+    # IETF protocol assignments; not ordinary public destinations.
     ipaddress.ip_network("192.0.0.0/24"),
+    # RFC 5737 TEST-NET-1 documentation space.
     ipaddress.ip_network("192.0.2.0/24"),
+    # Deprecated 6to4 relay anycast space; not a normal public endpoint.
     ipaddress.ip_network("192.88.99.0/24"),
+    # Legacy 6to4 relay anycast address retained as an explicit special case.
     ipaddress.ip_network("192.88.99.2/32"),
+    # RFC 1918 private IPv4 space; it can identify internal services.
     ipaddress.ip_network("192.168.0.0/16"),
+    # RFC 2544 benchmarking space; it is reserved for test traffic.
     ipaddress.ip_network("198.18.0.0/15"),
+    # RFC 5737 TEST-NET-2 documentation space.
     ipaddress.ip_network("198.51.100.0/24"),
+    # RFC 5737 TEST-NET-3 documentation space.
     ipaddress.ip_network("203.0.113.0/24"),
+    # IPv4 multicast space; it is not a single unicast destination.
     ipaddress.ip_network("224.0.0.0/4"),
+    # Reserved IPv4 space for future use; it is not globally routable.
     ipaddress.ip_network("240.0.0.0/4"),
+    # IPv6 unspecified address; it does not identify a destination.
     ipaddress.ip_network("::/128"),
+    # IPv6 loopback; a request would target the local process or host.
     ipaddress.ip_network("::1/128"),
+    # Well-known NAT64 prefix; it can represent an internal IPv4 destination.
     ipaddress.ip_network("64:ff9b::/96"),
+    # IPv6 discard-only space; packets must not be delivered normally.
     ipaddress.ip_network("100::/64"),
+    # IETF protocol assignments; not ordinary public destinations.
     ipaddress.ip_network("2001:1::/48"),
+    # IPv6 benchmarking space; it is reserved for test traffic.
     ipaddress.ip_network("2001:2::/48"),
+    # AS112 anycast/DNS infrastructure space; not a normal application endpoint.
     ipaddress.ip_network("2001:4:112::/48"),
+    # ORCHID IPv6 identifiers; they are not globally routable destinations.
     ipaddress.ip_network("2001:10::/28"),
+    # ORCHIDv2 IPv6 identifiers; they are not globally routable destinations.
     ipaddress.ip_network("2001:20::/28"),
+    # RFC 3849 IPv6 documentation space.
     ipaddress.ip_network("2001:db8::/32"),
+    # IPv6 documentation space for larger examples and documentation.
     ipaddress.ip_network("3fff::/20"),
+    # IPv6 special-purpose/reserved space, not ordinary public unicast.
     ipaddress.ip_network("5f00::/16"),
+    # Local-use NAT64 prefix; it can represent an internal IPv4 destination.
     ipaddress.ip_network("64:ff9b:1::/48"),
+    # IPv6 discard-only space; packets must not be delivered normally.
     ipaddress.ip_network("100:0:0:1::/64"),
+    # RFC 4193 unique-local IPv6 space; it can identify internal services.
     ipaddress.ip_network("fc00::/7"),
+    # IPv6 link-local space; it is valid only on the local link.
     ipaddress.ip_network("fe80::/10"),
+    # Deprecated IPv6 site-local space; it is not globally routable.
     ipaddress.ip_network("fec0::/10"),
+    # IPv6 multicast space; it is not a single unicast destination.
     ipaddress.ip_network("ff00::/8"),
 )
 
