@@ -32,6 +32,7 @@ from notifications_utils.safe_https import (
     INVALID_MAX_CONNECTION_ATTEMPTS,
     INVALID_MAX_REDIRECTS,
     INVALID_MAX_RESPONSE_BYTES,
+    INVALID_REDIRECT_POLICY,
     INVALID_METHOD,
     INVALID_PORT,
     INVALID_RESOLVED_ADDRESS,
@@ -56,6 +57,8 @@ from notifications_utils.safe_https import (
     USERINFO_NOT_ALLOWED,
     HTTPMethod,
     HTTPSPolicyError,
+    HTTPSRequestTarget,
+    HTTPSRedirectPolicy,
     HTTPSTransportError,
     ResolvedAddress,
     SafeHTTPSClient,
@@ -63,6 +66,7 @@ from notifications_utils.safe_https import (
     SystemAddressResolver,
     parse_https_url,
     validate,
+    validate_target,
     validate_address,
     validate_resolved_addresses,
 )
@@ -259,6 +263,31 @@ def test_validate_uses_system_resolver_when_no_resolver_is_injected(monkeypatch)
     assert target.hostname == "example.com"
     assert target.port == 8443
     assert calls == [("init",), ("example.com", 8443)]
+
+
+def test_validate_target_applies_target_policy_without_resolution():
+    target = parse_https_url("https://callback.example/hook")
+
+    validated = validate_target(target, allowed_hosts={"callback.example"})
+
+    assert validated is target
+
+
+def test_validate_target_rejects_non_target_objects():
+    with pytest.raises(HTTPSPolicyError) as error:
+        validate_target(cast(HTTPSRequestTarget, object()))
+
+    assert error.value.code == INVALID_URL
+
+
+def test_validate_target_rejects_disallowed_hosts():
+    target = parse_https_url("https://callback.example/hook")
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        validate_target(target, allowed_hosts={"other.example"})
+
+    assert error.value.code == HOST_NOT_ALLOWED
+    assert error.value.details == {"hostname": "callback.example"}
 
 
 @pytest.mark.parametrize(
@@ -790,15 +819,7 @@ def test_safe_client_connects_to_ip_literals_without_dns(fake_http, url, sockadd
         ({"max_response_bytes": 1.5}, INVALID_MAX_RESPONSE_BYTES),
         ({"max_response_bytes": "5"}, INVALID_MAX_RESPONSE_BYTES),
         ({"max_response_bytes": None}, INVALID_MAX_RESPONSE_BYTES),
-        ({"follow_redirects": 1}, INVALID_FOLLOW_REDIRECTS),
-        ({"follow_redirects": "true"}, INVALID_FOLLOW_REDIRECTS),
-        ({"allow_cross_origin_redirects": 1}, INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS),
-        ({"allow_cross_origin_redirects": "true"}, INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS),
-        ({"max_redirects": -1}, INVALID_MAX_REDIRECTS),
-        ({"max_redirects": True}, INVALID_MAX_REDIRECTS),
-        ({"max_redirects": 1.5}, INVALID_MAX_REDIRECTS),
-        ({"max_redirects": "5"}, INVALID_MAX_REDIRECTS),
-        ({"max_redirects": None}, INVALID_MAX_REDIRECTS),
+        ({"redirect_policy": object()}, INVALID_REDIRECT_POLICY),
     ],
 )
 def test_safe_client_rejects_invalid_request_arguments_before_network(fake_http, arguments, code):
@@ -807,6 +828,28 @@ def test_safe_client_rejects_invalid_request_arguments_before_network(fake_http,
 
     with pytest.raises(HTTPSPolicyError) as error:
         harness.client.request(**request_arguments)
+
+    assert error.value.code == code
+    assert harness.resolver.calls == []
+    assert harness.connector.calls == []
+
+
+@pytest.mark.parametrize(
+    ("policy", "code"),
+    [
+        (HTTPSRedirectPolicy(follow_redirects=cast(bool, 1)), INVALID_FOLLOW_REDIRECTS),
+        (HTTPSRedirectPolicy(max_redirects=cast(int, -1)), INVALID_MAX_REDIRECTS),
+        (
+            HTTPSRedirectPolicy(allow_cross_origin_redirects=cast(bool, "true")),
+            INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS,
+        ),
+    ],
+)
+def test_safe_client_rejects_invalid_redirect_policy_values_before_network(fake_http, policy, code):
+    harness = make_client()
+
+    with pytest.raises(HTTPSPolicyError) as error:
+        harness.client.request("POST", "https://callback.example/hook", redirect_policy=policy)
 
     assert error.value.code == code
     assert harness.resolver.calls == []

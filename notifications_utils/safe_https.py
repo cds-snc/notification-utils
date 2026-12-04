@@ -1,37 +1,42 @@
 """Secure, policy-enforced HTTPS requests for caller-controlled destinations.
 
 The public functional API consists of :func:`parse_https_url`,
-:func:`validate`, :func:`validate_address`, and
+:func:`validate`, :func:`validate_target`, :func:`validate_address`, and
 :func:`validate_resolved_addresses`. Use ``parse_https_url`` to validate and
 normalize an HTTPS URL without resolving hostnames; IP literals are still
 checked against address policy. Use ``validate`` for point-in-time preflight
 checks that parse and normalize the URL, resolve hostname targets, and
 validate every current resolver answer without opening a socket or making an
-HTTP request. Use the address validation functions when resolving or
-inspecting numeric socket addresses independently of a request.
+HTTP request. Use ``validate_target`` to re-check a prebuilt
+:class:`HTTPSRequestTarget` without DNS or transport I/O. Use the address
+validation functions when resolving or inspecting numeric socket addresses
+independently of a request.
 
 For a complete HTTPS exchange, construct :class:`SafeHTTPSClient` and call
-``request`` with either the original URL or an :class:`HTTPSRequestTarget`.
-The client resolves hostnames before opening a connection, validates every
-resolved address, and either reuses an idle connection pinned to its original
-validated address or connects directly to a validated numeric address before
-verifying TLS. By default, pooled connections are reused without a fresh DNS
-lookup; set ``revalidate_dns_on_reuse=True`` when each request must revalidate
-the current resolver answers. It returns an :class:`HTTPSResponse`. The
-default :class:`SystemAddressResolver` and :class:`SocketAddressConnector` can
-be replaced with implementations of :class:`AddressResolver` and
+``request`` (or convenience methods like ``get`` and ``post``) with either the
+original URL or an :class:`HTTPSRequestTarget`. Request methods may be provided
+as strings or :class:`HTTPMethod` values. Redirect behavior can be configured
+with scalar arguments or :class:`HTTPSRedirectPolicy`. The client resolves
+hostnames before opening a connection, validates every resolved address, and
+either reuses an idle connection pinned to its original validated address or
+connects directly to a validated numeric address before verifying TLS. By
+default, pooled connections are reused without a fresh DNS lookup; set
+``revalidate_dns_on_reuse=True`` when each request must revalidate the current
+resolver answers. It returns an :class:`HTTPSResponse`. The default
+:class:`SystemAddressResolver` and :class:`SocketAddressConnector` can be
+replaced with implementations of :class:`AddressResolver` and
 :class:`AddressConnector` for tests.
 
 Redirects are disabled by default and 3xx responses are returned unchanged.
-Set ``follow_redirects=True`` to enable bounded redirect handling for
-``301``, ``302``, ``303``, ``307``, and ``308`` responses. Relative and
-absolute ``Location`` values are supported. Each redirect hop is parsed as a
-fresh HTTPS target and policy-validated. A new connection is resolved,
-address-validated, connected, and TLS-validated; a matching pooled connection
-may be reused without a new DNS lookup. Redirect loops and excessive redirect
-chains are rejected. Cross-origin redirects are blocked by default and require
-explicit opt-in; when allowed, sensitive headers are stripped before the
-cross-origin hop.
+Set ``redirect_policy=HTTPSRedirectPolicy(follow_redirects=True)`` to enable
+bounded redirect handling for ``301``, ``302``, ``303``, ``307``, and ``308``
+responses. Relative and absolute ``Location`` values are supported. Each
+redirect hop is parsed as a fresh HTTPS target and policy-validated. A new
+connection is resolved, address-validated, connected, and TLS-validated; a
+matching pooled connection may be reused without a new DNS lookup. Redirect
+loops and excessive redirect chains are rejected. Cross-origin redirects are
+blocked by default and require explicit opt-in; when allowed, sensitive
+headers are stripped before the cross-origin hop.
 
 Policy violations raise :class:`HTTPSPolicyError`; DNS, connection, TLS, and
 HTTP failures raise :class:`HTTPSTransportError`. Both expose a stable
@@ -94,6 +99,7 @@ INVALID_MAX_RESPONSE_BYTES = "invalid_max_response_bytes"
 INVALID_FOLLOW_REDIRECTS = "invalid_follow_redirects"
 INVALID_MAX_REDIRECTS = "invalid_max_redirects"
 INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS = "invalid_allow_cross_origin_redirects"
+INVALID_REDIRECT_POLICY = "invalid_redirect_policy"
 INVALID_REVALIDATE_DNS_ON_REUSE = "invalid_revalidate_dns_on_reuse"
 INVALID_MAX_CONNECTION_ATTEMPTS = "invalid_max_connection_attempts"
 URL_TOO_LONG = "url_too_long"
@@ -307,6 +313,15 @@ class HTTPMethod(str, Enum):
     POST = "POST"
     PUT = "PUT"
     TRACE = "TRACE"
+
+
+@dataclass(frozen=True, slots=True)
+class HTTPSRedirectPolicy:
+    """Redirect behavior for :class:`SafeHTTPSClient` requests."""
+
+    follow_redirects: bool = False
+    max_redirects: int = _DEFAULT_MAX_REDIRECTS
+    allow_cross_origin_redirects: bool = False
 
 
 class AddressResolver(Protocol):
@@ -533,7 +548,6 @@ def validate(
     This function is a point-in-time preflight check; request execution still
     performs fresh DNS resolution and address validation immediately before
     selecting or opening a connection.
-    validation immediately before selecting or opening a connection.
 
     Args:
         url: An absolute HTTPS URL.
@@ -555,6 +569,31 @@ def validate(
     active_resolver = resolver if resolver is not None else SystemAddressResolver()
     _resolve_and_validate(active_resolver, target.hostname, target.port)
     return target
+
+
+def validate_target(
+    target: HTTPSRequestTarget,
+    *,
+    allowed_hosts: Iterable[str] | None = None,
+) -> HTTPSRequestTarget:
+    """Validate a prebuilt HTTPS request target against URL and host policy.
+
+    This is the target-object equivalent of :func:`validate` and applies the
+    same structural checks, IP-literal address policy, and optional exact host
+    allowlist without performing DNS resolution or network I/O.
+
+    Args:
+        target: The request target to validate.
+        allowed_hosts: Optional exact normalized host allowlist.
+
+    Returns:
+        The validated target.
+
+    Raises:
+        HTTPSPolicyError: If the target is malformed or violates policy.
+    """
+
+    return _validate_target(target, _normalize_allowed_hosts(allowed_hosts))
 
 
 def _in_any_network(address: IPAddress, networks: Iterable[_IPNetwork]) -> bool:
@@ -844,6 +883,24 @@ def _validate_max_redirects(max_redirects: int) -> None:
 def _validate_allow_cross_origin_redirects(allow_cross_origin_redirects: bool) -> None:
     if not isinstance(allow_cross_origin_redirects, bool):
         raise _policy_error(INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS)
+
+
+def _normalize_redirect_policy(
+    redirect_policy: HTTPSRedirectPolicy | None,
+) -> tuple[bool, int, bool]:
+    if redirect_policy is None:
+        redirect_policy = HTTPSRedirectPolicy()
+    elif not isinstance(redirect_policy, HTTPSRedirectPolicy):
+        raise _policy_error(INVALID_REDIRECT_POLICY)
+
+    _validate_follow_redirects(redirect_policy.follow_redirects)
+    _validate_max_redirects(redirect_policy.max_redirects)
+    _validate_allow_cross_origin_redirects(redirect_policy.allow_cross_origin_redirects)
+    return (
+        redirect_policy.follow_redirects,
+        redirect_policy.max_redirects,
+        redirect_policy.allow_cross_origin_redirects,
+    )
 
 
 def _validate_revalidate_dns_on_reuse(revalidate_dns_on_reuse: bool) -> None:
@@ -1168,19 +1225,18 @@ class SafeHTTPSClient:
         body: bytes | bytearray | memoryview | str | None = None,
         timeout: float = _DEFAULT_TIMEOUT_SECONDS,
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
-        follow_redirects: bool = False,
-        max_redirects: int = _DEFAULT_MAX_REDIRECTS,
-        allow_cross_origin_redirects: bool = False,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
     ) -> HTTPSResponse:
         """Send one validated HTTPS request and fully read its response.
 
         A string target is parsed with :func:`parse_https_url`; an existing
         :class:`HTTPSRequestTarget` is validated again before network access.
         The response body is bounded by ``max_response_bytes``. Redirects are
-        disabled by default. When ``follow_redirects=True``, redirects are
-        followed only for ``301``, ``302``, ``303``, ``307``, and ``308`` up
-        to ``max_redirects`` hops with loop detection. Relative ``Location``
-        values are resolved against the current request URL.
+        configured with ``redirect_policy`` and are disabled by default.
+        When enabled, redirects are followed only for ``301``, ``302``,
+        ``303``, ``307``, and ``308`` with bounded hop count and loop
+        detection. Relative ``Location`` values are resolved against the
+        current request URL.
 
         For redirect methods:
 
@@ -1196,9 +1252,10 @@ class SafeHTTPSClient:
         ``revalidate_dns_on_reuse=False``, a matching idle connection is reused
         without a fresh DNS lookup. Set it to ``True`` to require current
         resolver answers before pooled reuse. Cross-origin redirects are blocked
-        unless ``allow_cross_origin_redirects=True``. When a cross-origin
-        redirect is allowed, ``Authorization``, ``Proxy-Authorization``, and
-        ``Cookie`` headers are stripped before the redirected request.
+        unless ``redirect_policy.allow_cross_origin_redirects=True``.
+        When a cross-origin redirect is allowed, ``Authorization``,
+        ``Proxy-Authorization``, and ``Cookie`` headers are stripped before
+        the redirected request.
 
         Args:
             method: An HTTP method token, such as ``"GET"`` or ``"POST"``,
@@ -1209,9 +1266,8 @@ class SafeHTTPSClient:
             body: Optional UTF-8 string or bytes-like request body.
             timeout: Positive socket and HTTP timeout in seconds.
             max_response_bytes: Positive upper bound for the response body.
-            follow_redirects: Whether to follow supported redirect responses.
-            max_redirects: Maximum number of redirects to follow.
-            allow_cross_origin_redirects: Whether redirects may change origin.
+            redirect_policy: Optional redirect policy object. When omitted,
+                redirects remain disabled with default limits.
 
         Returns:
             The status, headers, and fully read response body.
@@ -1229,11 +1285,143 @@ class SafeHTTPSClient:
             body=body,
             timeout=timeout,
             max_response_bytes=max_response_bytes,
-            follow_redirects=follow_redirects,
-            max_redirects=max_redirects,
-            allow_cross_origin_redirects=allow_cross_origin_redirects,
+            redirect_policy=redirect_policy,
         )
         return self._request_with_redirects(options)
+
+    def get(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.GET,
+            target,
+            headers=headers,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def post(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | bytearray | memoryview | str | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.POST,
+            target,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def put(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | bytearray | memoryview | str | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.PUT,
+            target,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def patch(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | bytearray | memoryview | str | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.PATCH,
+            target,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def delete(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | bytearray | memoryview | str | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.DELETE,
+            target,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def head(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.HEAD,
+            target,
+            headers=headers,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
+
+    def options(
+        self,
+        target: str | HTTPSRequestTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        redirect_policy: HTTPSRedirectPolicy | None = None,
+    ) -> HTTPSResponse:
+        return self.request(
+            HTTPMethod.OPTIONS,
+            target,
+            headers=headers,
+            timeout=timeout,
+            max_response_bytes=max_response_bytes,
+            redirect_policy=redirect_policy,
+        )
 
     def _prepare_request(
         self,
@@ -1244,16 +1432,14 @@ class SafeHTTPSClient:
         body: bytes | bytearray | memoryview | str | None,
         timeout: float,
         max_response_bytes: int,
-        follow_redirects: bool,
-        max_redirects: int,
-        allow_cross_origin_redirects: bool,
+        redirect_policy: HTTPSRedirectPolicy | None,
     ) -> _RequestOptions:
         normalized_method = _validate_method(method)
         _validate_timeout(timeout)
         _validate_max_response_bytes(max_response_bytes)
-        _validate_follow_redirects(follow_redirects)
-        _validate_max_redirects(max_redirects)
-        _validate_allow_cross_origin_redirects(allow_cross_origin_redirects)
+        normalized_follow_redirects, normalized_max_redirects, normalized_allow_cross_origin_redirects = _normalize_redirect_policy(
+            redirect_policy,
+        )
 
         normalized_target = _validate_target(
             parse_https_url(target) if isinstance(target, str) else target,
@@ -1266,9 +1452,9 @@ class SafeHTTPSClient:
             body=_normalize_body(body),
             timeout=timeout,
             max_response_bytes=max_response_bytes,
-            follow_redirects=follow_redirects,
-            max_redirects=max_redirects,
-            allow_cross_origin_redirects=allow_cross_origin_redirects,
+            follow_redirects=normalized_follow_redirects,
+            max_redirects=normalized_max_redirects,
+            allow_cross_origin_redirects=normalized_allow_cross_origin_redirects,
         )
 
     def _request_with_redirects(self, options: _RequestOptions) -> HTTPSResponse:
@@ -1470,6 +1656,7 @@ __all__ = [
     "AddressResolver",
     "HTTPMethod",
     "HTTPSPolicyError",
+    "HTTPSRedirectPolicy",
     "HTTPSResponse",
     "HTTPSSecurityError",
     "HTTPSRequestTarget",
@@ -1494,6 +1681,7 @@ __all__ = [
     "INVALID_MAX_CONNECTION_ATTEMPTS",
     "INVALID_MAX_REDIRECTS",
     "INVALID_MAX_RESPONSE_BYTES",
+    "INVALID_REDIRECT_POLICY",
     "INVALID_METHOD",
     "INVALID_PORT",
     "INVALID_RESOLVED_ADDRESS",
@@ -1524,5 +1712,6 @@ __all__ = [
     "parse_https_url",
     "validate_address",
     "validate",
+    "validate_target",
     "validate_resolved_addresses",
 ]
