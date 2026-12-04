@@ -54,7 +54,6 @@ from notifications_utils.safe_https import (
     UNSUPPORTED_SCHEME,
     URL_TOO_LONG,
     USERINFO_NOT_ALLOWED,
-    HTTPSRedirectPolicy,
     HTTPSPolicyError,
     HTTPSTransportError,
     ResolvedAddress,
@@ -82,6 +81,7 @@ from tests.safe_https.support import (
     make_client,
     make_real_response,
     make_wire_client,
+    redirect_policy,
 )
 
 
@@ -601,7 +601,7 @@ def test_safe_client_follows_relative_redirect_when_enabled(fake_http):
     response = harness.client.request(
         "GET",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+        redirect_policy=redirect_policy(),
     )
 
     assert response.status_code == 200
@@ -619,11 +619,7 @@ def test_safe_client_redirect_policy_controls_redirect_behavior(fake_http):
 
     response = harness.client.get(
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(
-            follow_redirects=True,
-            max_redirects=5,
-            allow_cross_origin_redirects=False,
-        ),
+        redirect_policy=redirect_policy(),
     )
 
     assert response.status_code == 200
@@ -640,7 +636,7 @@ def test_safe_client_follows_absolute_https_redirect_when_enabled(fake_http):
     response = harness.client.request(
         "GET",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+        redirect_policy=redirect_policy(),
     )
 
     assert response.status_code == 200
@@ -672,7 +668,7 @@ def test_safe_client_does_not_follow_unsupported_redirect_status(fake_http):
     response = harness.client.request(
         "GET",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+        redirect_policy=redirect_policy(),
     )
 
     assert response.status_code == 304
@@ -706,7 +702,7 @@ def test_safe_client_ignores_conflicting_location_headers_when_redirects_disable
     response = harness.client.request(
         "GET",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=False),
+        redirect_policy=redirect_policy(follow_redirects=False),
     )
 
     assert response.status_code == 302
@@ -725,7 +721,7 @@ def test_safe_client_ignores_conflicting_location_headers_for_unsupported_redire
     response = harness.client.request(
         "GET",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+        redirect_policy=redirect_policy(),
     )
 
     assert response.status_code == 304
@@ -740,7 +736,7 @@ def test_safe_client_returns_supported_redirect_without_location(fake_http):
     response = harness.client.request(
         "GET",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+        redirect_policy=redirect_policy(),
     )
 
     assert response.status_code == 302
@@ -759,7 +755,7 @@ def test_safe_client_rejects_conflicting_redirect_locations(fake_http):
         harness.client.request(
             "GET",
             "https://callback.example/start",
-            redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+            redirect_policy=redirect_policy(),
         )
 
     assert error.value.code == REDIRECT_LOCATION_INVALID
@@ -786,7 +782,7 @@ def test_safe_client_rejects_unsafe_redirect_targets(fake_http, location, code):
         harness.client.request(
             "GET",
             "https://callback.example/start",
-            redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+            redirect_policy=redirect_policy(),
         )
 
     assert error.value.code == code
@@ -803,10 +799,7 @@ def test_safe_client_revalidates_dns_and_address_policy_for_redirect_targets(fak
     response = harness.client.request(
         "GET",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(
-            follow_redirects=True,
-            allow_cross_origin_redirects=True,
-        ),
+        redirect_policy=redirect_policy(allow_cross_origin_redirects=True),
     )
 
     assert response.status_code == 200
@@ -824,10 +817,7 @@ def test_safe_client_rejects_mixed_dns_answers_for_redirect_targets(fake_http):
         harness.client.request(
             "GET",
             "https://callback.example/start",
-            redirect_policy=HTTPSRedirectPolicy(
-                follow_redirects=True,
-                allow_cross_origin_redirects=True,
-            ),
+            redirect_policy=redirect_policy(allow_cross_origin_redirects=True),
         )
 
     assert error.value.code == MIXED_DNS_ANSWERS
@@ -845,10 +835,7 @@ def test_safe_client_uses_redirect_hostname_for_tls_sni(fake_http):
     harness.client.request(
         "GET",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(
-            follow_redirects=True,
-            allow_cross_origin_redirects=True,
-        ),
+        redirect_policy=redirect_policy(allow_cross_origin_redirects=True),
     )
 
     assert harness.tls_context.calls == [
@@ -868,7 +855,7 @@ def test_safe_client_enforces_redirect_limit(fake_http):
         harness.client.request(
             "GET",
             "https://callback.example/start",
-            redirect_policy=HTTPSRedirectPolicy(follow_redirects=True, max_redirects=1),
+            redirect_policy=redirect_policy(max_redirects=1),
         )
 
     assert error.value.code == REDIRECT_LIMIT_EXCEEDED
@@ -889,7 +876,7 @@ def test_safe_client_detects_redirect_loops(fake_http):
         harness.client.request(
             "GET",
             "https://callback.example/start",
-            redirect_policy=HTTPSRedirectPolicy(follow_redirects=True, max_redirects=5),
+            redirect_policy=redirect_policy(max_redirects=5),
         )
 
     assert error.value.code == REDIRECT_LOOP
@@ -910,7 +897,7 @@ def test_safe_client_redirect_loop_details_do_not_leak_query_tokens(fake_http):
         harness.client.request(
             "GET",
             "https://callback.example/start?token=secret",
-            redirect_policy=HTTPSRedirectPolicy(follow_redirects=True, max_redirects=5),
+            redirect_policy=redirect_policy(max_redirects=5),
         )
 
     assert error.value.code == REDIRECT_LOOP
@@ -930,7 +917,7 @@ def test_safe_client_preserves_method_and_body_on_preserving_redirects(fake_http
         "PATCH",
         "https://callback.example/start",
         body=b"payload",
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+        redirect_policy=redirect_policy(),
     )
 
     assert fake_http.instances[0].requests[0][0:3] == ("PATCH", "/start", b"payload")
@@ -948,7 +935,7 @@ def test_safe_client_converts_303_post_to_get_and_drops_body(fake_http):
         "POST",
         "https://callback.example/start",
         body=b"payload",
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+        redirect_policy=redirect_policy(),
     )
 
     assert fake_http.instances[1].requests[0][0:3] == ("GET", "/next", None)
@@ -971,7 +958,7 @@ def test_safe_client_strips_body_framing_headers_when_redirect_drops_body(fake_h
             "Content-Type": "application/octet-stream",
         },
         body=b"payload",
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+        redirect_policy=redirect_policy(),
     )
 
     redirected_headers = fake_http.instances[1].requests[0][3]
@@ -991,7 +978,7 @@ def test_safe_client_preserves_head_for_303(fake_http):
     harness.client.request(
         "HEAD",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+        redirect_policy=redirect_policy(),
     )
 
     assert fake_http.instances[1].requests[0][0] == "HEAD"
@@ -1025,7 +1012,7 @@ def test_safe_client_applies_documented_301_302_method_rules(
         method,
         "https://callback.example/start",
         body=body,
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+        redirect_policy=redirect_policy(),
     )
 
     assert fake_http.instances[1].requests[0][0:3] == (expected_method, "/next", expected_body)
@@ -1041,7 +1028,7 @@ def test_safe_client_preserves_headers_on_same_origin_redirect(fake_http):
     harness.client.request(
         "GET",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+        redirect_policy=redirect_policy(),
         headers={
             "Authorization": "Bearer token",
             "Proxy-Authorization": "Proxy secret",
@@ -1068,7 +1055,7 @@ def test_safe_client_rejects_cross_origin_redirects_by_default(fake_http):
         harness.client.request(
             "GET",
             "https://callback.example/start",
-            redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+            redirect_policy=redirect_policy(),
         )
 
     assert error.value.code == CROSS_ORIGIN_REDIRECT
@@ -1087,10 +1074,7 @@ def test_safe_client_can_follow_cross_origin_redirects_when_enabled(fake_http):
     response = harness.client.request(
         "GET",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(
-            follow_redirects=True,
-            allow_cross_origin_redirects=True,
-        ),
+        redirect_policy=redirect_policy(allow_cross_origin_redirects=True),
     )
 
     assert response.status_code == 200
@@ -1107,10 +1091,7 @@ def test_safe_client_strips_sensitive_headers_on_cross_origin_redirect(fake_http
     harness.client.request(
         "GET",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(
-            follow_redirects=True,
-            allow_cross_origin_redirects=True,
-        ),
+        redirect_policy=redirect_policy(allow_cross_origin_redirects=True),
         headers={
             "Authorization": "Bearer token",
             "Proxy-Authorization": "Proxy secret",
@@ -1136,10 +1117,7 @@ def test_safe_client_rebuilds_host_header_for_redirect_target(fake_http):
     harness.client.request(
         "GET",
         "https://callback.example/start",
-        redirect_policy=HTTPSRedirectPolicy(
-            follow_redirects=True,
-            allow_cross_origin_redirects=True,
-        ),
+        redirect_policy=redirect_policy(allow_cross_origin_redirects=True),
     )
 
     assert fake_http.instances[0].requests[0][3]["Host"] == "callback.example"
@@ -1155,7 +1133,7 @@ def test_safe_client_applies_response_size_limits_to_redirect_responses(fake_htt
             "GET",
             "https://callback.example/start",
             max_response_bytes=5,
-            redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+            redirect_policy=redirect_policy(),
         )
 
     assert error.value.code == RESPONSE_TOO_LARGE
@@ -1174,7 +1152,7 @@ def test_safe_client_applies_response_size_limits_to_final_redirected_response(f
             "GET",
             "https://callback.example/start",
             max_response_bytes=5,
-            redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+            redirect_policy=redirect_policy(),
         )
 
     assert error.value.code == RESPONSE_TOO_LARGE
@@ -1189,7 +1167,7 @@ def test_safe_client_returns_non_redirect_responses_unchanged_with_redirects_ena
         "POST",
         "https://callback.example/hook",
         body=b"payload",
-        redirect_policy=HTTPSRedirectPolicy(follow_redirects=True),
+        redirect_policy=redirect_policy(),
     )
 
     assert response.status_code == 201

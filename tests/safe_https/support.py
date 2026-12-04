@@ -6,7 +6,7 @@ from typing import NamedTuple, cast
 
 import notifications_utils.safe_https as safe_https
 import pytest
-from notifications_utils.safe_https import ResolvedAddress, SafeHTTPSClient
+from notifications_utils.safe_https import HTTPSRedirectPolicy, ResolvedAddress, SafeHTTPSClient
 
 
 class FakeResolver:
@@ -197,6 +197,19 @@ def make_wire_client():
         ssl_context=cast(ssl.SSLContext, FakeTLSContext()),
     )
     return client, connector
+
+
+def redirect_policy(
+    *,
+    follow_redirects: bool = True,
+    max_redirects: int = 5,
+    allow_cross_origin_redirects: bool = False,
+) -> HTTPSRedirectPolicy:
+    return HTTPSRedirectPolicy(
+        follow_redirects=follow_redirects,
+        max_redirects=max_redirects,
+        allow_cross_origin_redirects=allow_cross_origin_redirects,
+    )
 
 
 ALL_HEADER_NAME_CHARACTERS = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"

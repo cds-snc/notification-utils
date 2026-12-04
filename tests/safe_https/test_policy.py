@@ -58,7 +58,6 @@ from notifications_utils.safe_https import (
     HTTPMethod,
     HTTPSPolicyError,
     HTTPSRequestTarget,
-    HTTPSRedirectPolicy,
     HTTPSTransportError,
     ResolvedAddress,
     SafeHTTPSClient,
@@ -86,6 +85,7 @@ from tests.safe_https.support import (
     make_client,
     make_real_response,
     make_wire_client,
+    redirect_policy,
 )
 
 
@@ -837,10 +837,10 @@ def test_safe_client_rejects_invalid_request_arguments_before_network(fake_http,
 @pytest.mark.parametrize(
     ("policy", "code"),
     [
-        (HTTPSRedirectPolicy(follow_redirects=cast(bool, 1)), INVALID_FOLLOW_REDIRECTS),
-        (HTTPSRedirectPolicy(max_redirects=cast(int, -1)), INVALID_MAX_REDIRECTS),
+        (redirect_policy(follow_redirects=cast(bool, 1)), INVALID_FOLLOW_REDIRECTS),
+        (redirect_policy(max_redirects=cast(int, -1)), INVALID_MAX_REDIRECTS),
         (
-            HTTPSRedirectPolicy(allow_cross_origin_redirects=cast(bool, "true")),
+            redirect_policy(allow_cross_origin_redirects=cast(bool, "true")),
             INVALID_ALLOW_CROSS_ORIGIN_REDIRECTS,
         ),
     ],
