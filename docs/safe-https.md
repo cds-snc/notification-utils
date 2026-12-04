@@ -11,7 +11,10 @@ from notifications_utils.safe_https import SafeHTTPSClient, parse_https_url, val
 
 target = parse_https_url(endpoint_url)
 preflight = validate(endpoint_url)
-response = SafeHTTPSClient().request(
+response = SafeHTTPSClient(
+    revalidate_dns_on_reuse=False,
+    max_connection_attempts=4,
+).request(
     "POST",
     target,
     headers={"Content-Type": "application/json"},
@@ -31,9 +34,10 @@ redirected = SafeHTTPSClient().request(
 The main entry points are:
 
 - `parse_https_url(url) -> HTTPSRequestTarget`: pure HTTPS parsing and target normalization.
-- `validate(url, resolver=None) -> HTTPSRequestTarget`: point-in-time URL/DNS/address-policy preflight validation without opening a socket or sending an HTTP request.
+- `validate(url, resolver=None, allowed_hosts=None) -> HTTPSRequestTarget`: the same preflight validation with an optional exact host allowlist.
 - `validate_address(address)` and `validate_resolved_addresses(addresses)`: pure address policy checks.
-- `SafeHTTPSClient.request(method, target, headers, body, timeout, max_response_bytes, follow_redirects, max_redirects, allow_cross_origin_redirects) -> HTTPSResponse`: one safe HTTPS exchange with optional bounded redirects.
+- `SafeHTTPSClient(...).request(method, target, headers, body, timeout, max_response_bytes, follow_redirects, max_redirects, allow_cross_origin_redirects) -> HTTPSResponse`: one safe HTTPS exchange with optional bounded redirects.
+- `SafeHTTPSClient.close()`: close the client's idle keep-alive connections; the client also supports context-manager cleanup.
 - `HTTPSResponse`: status code, reason, response headers, and fully read, size-bounded response body.
 - `AddressResolver` and `AddressConnector`: injectable resolver and numeric-socket seams for tests.
 - `SystemAddressResolver` and `SocketAddressConnector`: default production implementations.
@@ -53,7 +57,7 @@ The package does not depend on Flask, WTForms, Flask-Babel, request globals, app
 
 URLs that need safety, including callback destinations, must use HTTPS and have strict ASCII DNS labels or IPv4/IPv6 literals. The parser rejects unsupported schemes, userinfo, fragments, malformed ports, controls, backslashes, malformed percent encoding, encoded authority text, zone-scoped IPv6, invalid hosts, and non-ASCII hostnames. Unicode/IDNA hostnames are intentionally outside this API.
 
-For hostnames, the transport performs a fresh uncached A/AAAA resolution immediately before each request. Every answer must be globally routable. Private, loopback, link-local, deprecated site-local (`fec0::/10`), metadata, reserved, multicast, unspecified, documentation, shared, and other non-global addresses are rejected. IPv4-mapped IPv6 answers are rejected. A mixture of safe and unsafe answers is rejected as `mixed_dns_answers`; the safe subset is never selected.
+For hostnames, the transport performs a fresh uncached A/AAAA resolution before opening each new connection. Every answer must be globally routable. Private, loopback, link-local, deprecated site-local (`fec0::/10`), metadata, reserved, multicast, unspecified, documentation, shared, and other non-global addresses are rejected. IPv4-mapped IPv6 answers are rejected. Duplicate resolver answers are removed while preserving first-seen order. A mixture of safe and unsafe answers is rejected as `mixed_dns_answers`; the safe subset is never selected.
 
 Numeric literals receive the same address policy and do not trigger a second hostname lookup.
 
@@ -61,8 +65,13 @@ Numeric literals receive the same address policy and do not trigger a second hos
 normalizes the URL, resolves hostname targets, and validates every returned
 address without opening a TCP connection, performing TLS, making an HTTP
 request, or following redirects. A later `SafeHTTPSClient.request` call still
-performs a fresh DNS resolution and address validation immediately before
-connecting, because DNS results can change between validation and use.
+performs fresh DNS resolution and address validation when it needs to open a
+new connection. With `revalidate_dns_on_reuse=True`, it also performs that
+validation before reusing a pooled connection.
+
+An optional `allowed_hosts` value restricts requests to exact normalized
+hostnames or IP literals. Host allowlisting is applied to every redirect target
+and does not replace DNS or address validation.
 
 Request headers are validated before any network activity. Names and values must be strings, names must be unique ignoring case, and a caller-supplied `Host` header is rejected because the transport sets it from the validated target. Header names must be HTTP tokens (letters, digits, and ``!#$%&'*+-.^_`|~``), so names containing spaces, colons, control characters, or non-ASCII characters are rejected. Values must be ASCII and must not contain control characters other than horizontal tab. Violations are reported as `invalid_header`.
 
@@ -78,7 +87,7 @@ TLS uses certificate verification and hostname checking with the existing `certi
 
 Redirects are disabled by default. A 3xx response is returned to the caller unless `follow_redirects=True`.
 
-When enabled, redirects are followed only for `301`, `302`, `303`, `307`, and `308`. The redirect limit is bounded by `max_redirects` (default `5`). Relative and absolute `Location` values are supported. Each redirect hop repeats the same protection pipeline: parse target, resolve DNS immediately before connecting, validate every resolver answer, connect by numeric address, and re-run TLS hostname/certificate validation.
+When enabled, redirects are followed only for `301`, `302`, `303`, `307`, and `308`. The redirect limit is bounded by `max_redirects` (default `5`). Relative and absolute `Location` values are supported. Each redirect hop repeats the same URL and host-policy checks. A new connection resolves DNS immediately before connection selection and validates every resolver answer. With the default `revalidate_dns_on_reuse=False`, a matching same-origin idle connection may be reused without a fresh DNS lookup; `True` requires current resolver answers before reuse.
 
 Cross-origin redirects are blocked unless `allow_cross_origin_redirects=True`. If cross-origin redirects are allowed, `Authorization`, `Proxy-Authorization`, and `Cookie` headers are stripped before the cross-origin hop, and `Host` is always rebuilt from the validated redirect target.
 
@@ -86,7 +95,35 @@ Allowing redirects to arbitrary destinations can still expose application data. 
 
 Response bodies are bounded so that an untrusted endpoint cannot exhaust the memory of the calling process. `max_response_bytes` defaults to 1 MiB (1,048,576 bytes) and must be a positive integer; there is no unbounded mode, and callers that expect larger responses pass a larger limit. A response whose declared `Content-Length` exceeds the limit is rejected without reading its body. Otherwise at most `max_response_bytes + 1` bytes are read, which also bounds chunked responses. An oversized response raises `response_too_large` rather than returning a truncated body.
 
-The transport creates a fresh connection for each request and does not log request URLs, headers, bearer tokens, or bodies. Structured errors contain only safe details such as an error code, exception type, address-policy reason, DNS answer counts, or the configured response size limit.
+Each `SafeHTTPSClient` owns a bounded pool of idle keep-alive connections. Before
+every new connection, the transport performs fresh hostname resolution and
+validates every answer. By default, an idle connection is reused for its
+connection lifetime without another DNS lookup. Set
+`revalidate_dns_on_reuse=True` to require its address to remain in the current
+validated answer set before reuse. The default 30-second setting is idle
+expiry, not a maximum active connection age. Connections are discarded after
+protocol, timeout, I/O, TLS, peer-address, or response-size failures, and idle
+connections are expired automatically. Call `client.close()` when the client is
+no longer needed, or use it as a context manager, to close all remaining idle
+sockets deterministically.
+
+The client tries at most `max_connection_attempts` validated addresses for a
+new connection, defaulting to `4`. All resolver answers are validated before
+this cap is applied, so an unsafe answer beyond the cap still rejects the
+complete answer set. A cap can cause a request to fail when a later validated
+address would have been reachable.
+
+URLs are limited to 8192 characters before parsing. After a numeric connection
+is opened, the peer address is checked against the validated destination; a
+mismatch fails with `peer_address_mismatch`.
+
+The client retains one verified TLS context, allowing normal TLS session
+resumption for new sockets where the runtime and peer support it. Reused
+keep-alive connections avoid both a new TCP connect and a new TLS handshake;
+cross-origin redirects never share connections. The transport does not log
+request URLs, headers, bearer tokens, or bodies. Structured errors contain only
+safe details such as an error code, exception type, address-policy reason, DNS
+answer counts, or the configured response size limit.
 
 ## Errors
 
@@ -99,9 +136,9 @@ Every `HTTPSSecurityError` exposes:
 
 `HTTPSPolicyError` failures are permanent and have `retryable == False`. Policy identifiers are:
 
-`invalid_url`, `unsupported_scheme`, `userinfo_not_allowed`, `fragment_not_allowed`, `ambiguous_encoding`, `invalid_host`, `non_ascii_hostname`, `invalid_port`, `invalid_resolved_address`, `no_addresses`, `unsafe_address`, `metadata_address`, `ipv4_mapped_ipv6`, `mixed_dns_answers`, `invalid_method`, `invalid_header`, `host_header_not_allowed`, `invalid_body`, `invalid_timeout`, `invalid_max_response_bytes`, `invalid_follow_redirects`, `invalid_max_redirects`, `invalid_allow_cross_origin_redirects`, `cross_origin_redirect`, and `insecure_tls_context`.
+`invalid_url`, `unsupported_scheme`, `userinfo_not_allowed`, `fragment_not_allowed`, `ambiguous_encoding`, `invalid_host`, `non_ascii_hostname`, `invalid_port`, `invalid_resolved_address`, `no_addresses`, `unsafe_address`, `metadata_address`, `ipv4_mapped_ipv6`, `mixed_dns_answers`, `invalid_method`, `invalid_header`, `host_header_not_allowed`, `invalid_body`, `invalid_timeout`, `invalid_max_response_bytes`, `invalid_follow_redirects`, `invalid_max_redirects`, `invalid_allow_cross_origin_redirects`, `invalid_revalidate_dns_on_reuse`, `invalid_max_connection_attempts`, `invalid_allowed_hosts`, `url_too_long`, `host_not_allowed`, `cross_origin_redirect`, and `insecure_tls_context`.
 
-`HTTPSTransportError` identifiers are `dns_resolution_failed`, `dns_no_addresses`, `connection_failed`, `connection_timeout`, `tls_certificate_failed`, `tls_failed`, `http_io_failed`, `http_timeout`, `http_protocol_failed`, `response_too_large`, `redirect_limit_exceeded`, `redirect_loop`, and `redirect_location_invalid`. DNS, connection, timeout, I/O, and handshake failures are retryable by default. Certificate verification failures, oversized responses, and redirect-loop/limit failures are transport failures but are marked non-retryable. A response status code, including a 3xx or 5xx status, is not itself a transport exception.
+`HTTPSTransportError` identifiers are `dns_resolution_failed`, `dns_no_addresses`, `connection_failed`, `connection_timeout`, `tls_certificate_failed`, `tls_failed`, `http_io_failed`, `http_timeout`, `http_protocol_failed`, `response_too_large`, `peer_address_mismatch`, `redirect_limit_exceeded`, `redirect_loop`, and `redirect_location_invalid`. DNS, connection, timeout, I/O, and handshake failures are retryable by default. Certificate verification failures, peer mismatches, oversized responses, and redirect-loop/limit failures are transport failures but are marked non-retryable. A response status code, including a 3xx or 5xx status, is not itself a transport exception.
 
 ## Testing Consumers
 
