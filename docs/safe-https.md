@@ -2,6 +2,46 @@
 
 The safe HTTPS API in `notifications-utils` is framework-neutral and is intended for caller-controlled outbound HTTPS requests, including user-configured callbacks. The released API is available in version `54.3.0`.
 
+## SSRF protection
+
+This module is intended to protect caller-controlled HTTPS requests from
+server-side request forgery (SSRF), including DNS-rebinding attacks.
+
+A vulnerable pattern is:
+
+```text
+validate URL -> resolve and approve an address -> give the original hostname to another HTTP client
+```
+
+The final client call can resolve the hostname again. If the DNS answer changes
+between those steps, the request may reach a private service, loopback
+address, link-local service, or cloud metadata endpoint instead of the address
+that was validated.
+
+`safe_https` keeps the security decision at the connection boundary:
+
+```text
+URL policy -> DNS resolution -> complete address validation -> numeric connection -> TLS/HTTP
+```
+
+The client validates every resolver answer, connects directly to a validated
+numeric address, and still verifies TLS against the original hostname for SNI
+and certificate validation. Redirect targets repeat the same policy checks.
+
+The complete-request protection applies to requests made through
+`SafeHTTPSClient`, which validates and connects to the approved numeric
+address. The lower-level `parse_https_url`, `validate`, `validate_target`,
+`validate_address`, and `validate_resolved_addresses` functions are preflight
+or building-block helpers; they do not bind a later request made through
+another HTTP client to the address they inspected. A caller that validates
+with `validate()` and then passes the original hostname to `requests` can
+still be vulnerable to DNS rebinding.
+
+This is not a replacement for network egress controls and does not protect
+requests made through `requests`, `urllib3`, proxy infrastructure, or other
+HTTP clients. The repository has other `requests`-based integrations; they are
+outside this module's SSRF guarantee.
+
 ## Public API
 
 Import the shared policy and transport directly from `notifications_utils.safe_https`:
@@ -71,6 +111,12 @@ The main entry points are:
 - `AddressResolver` and `AddressConnector`: injectable resolver and numeric-socket seams for tests.
 - `SystemAddressResolver` and `SocketAddressConnector`: default production implementations.
 - `HTTPSPolicyError` and `HTTPSTransportError`: structured failure types.
+
+Internally, the implementation follows the same stages as the public API:
+target policy produces a normalized target, address policy validates resolver
+answers, the connector opens a numeric socket, and the client performs the
+HTTPS exchange. Those stages are private implementation details; consumers
+should continue importing the supported API from `notifications_utils.safe_https`.
 
 Preflight validation example:
 
