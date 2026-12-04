@@ -28,12 +28,19 @@ The client validates every resolver answer, connects directly to a validated
 numeric address, and still verifies TLS against the original hostname for SNI
 and certificate validation. Redirect targets repeat the same policy checks.
 
-This protection applies only to requests made through `SafeHTTPSClient` or
-the lower-level functions in this module. It is not a replacement for network
-egress controls and does not protect requests made through `requests`,
-`urllib3`, proxy infrastructure, or other HTTP clients. The repository has
-other `requests`-based integrations; they are outside this module's SSRF
-guarantee.
+The complete-request protection applies to requests made through
+`SafeHTTPSClient`, which validates and connects to the approved numeric
+address. The lower-level `parse_https_url`, `validate`, `validate_target`,
+`validate_address`, and `validate_resolved_addresses` functions are preflight
+or building-block helpers; they do not bind a later request made through
+another HTTP client to the address they inspected. A caller that validates
+with `validate()` and then passes the original hostname to `requests` can
+still be vulnerable to DNS rebinding.
+
+This is not a replacement for network egress controls and does not protect
+requests made through `requests`, `urllib3`, proxy infrastructure, or other
+HTTP clients. The repository has other `requests`-based integrations; they are
+outside this module's SSRF guarantee.
 
 ## Public API
 

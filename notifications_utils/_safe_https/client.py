@@ -40,10 +40,6 @@ from .errors import (
     _transport_error,
 )
 from .policy import (
-    _DEFAULT_MAX_CONNECTION_ATTEMPTS,
-    _DEFAULT_MAX_RESPONSE_BYTES,
-    _DEFAULT_TIMEOUT_SECONDS,
-    _REDIRECT_STATUS_CODES,
     _absolute_url_for_target,
     _headers_with_host,
     _normalize_allowed_hosts,
@@ -74,6 +70,10 @@ from .types import (
 
 _MAX_IDLE_CONNECTIONS = 8
 _IDLE_CONNECTION_TIMEOUT_SECONDS = 30.0
+_DEFAULT_TIMEOUT_SECONDS = 10.0
+_DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
+_DEFAULT_MAX_CONNECTION_ATTEMPTS = 4
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 
 
 def _response_too_large(max_response_bytes: int) -> HTTPSTransportError:
