@@ -1,0 +1,41 @@
+name: Create GitHub release
+
+on:
+  push:
+    tags:
+      - "*.*.*"
+
+permissions: {}
+
+jobs:
+  release:
+    name: Create release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Validate semantic version tag
+        id: validate-tag
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          if [[ "$TAG_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping non-semantic-version tag: $TAG_NAME"
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate release notes and create release
+        if: steps.validate-tag.outputs.valid == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$TAG_NAME" \
+            --generate-notes
