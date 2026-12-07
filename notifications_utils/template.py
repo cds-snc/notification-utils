@@ -397,7 +397,7 @@ class HTMLEmailTemplate(WithSubjectTemplate):
         alt_text_fr=None,
         asset_domain=None,
         branding_type=None,
-        fip_logo_height=54,
+        fip_logo_height=36,
         show_header=None,
         show_footer=None,
         enable_inline_images=False,
@@ -528,7 +528,7 @@ class EmailPreviewTemplate(WithSubjectTemplate):
         alt_text_fr=None,
         user_language="en",
         branding_type=None,
-        fip_logo_height=54,
+        fip_logo_height=36,
         show_header=None,
         show_footer=None,
     ):

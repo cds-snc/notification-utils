@@ -1,5 +1,9 @@
 # Changelog
 
+## 54.4.0 - 2026-12-04
+
+- Added the `fip` email branding type. `HTMLEmailTemplate` and `EmailPreviewTemplate` accept `branding_type` and `fip_logo_height` (default `36`). When `branding_type == "fip"`, the brand logo (a generated 1800×108 PNG) is shown at `fip_logo_height` pixels high with its natural width, with no brand colour border or background, instead of the custom logo layouts.
+
 ## 54.3.0 - 2026-10-22
 
 - Added framework-neutral HTTPS URL parsing and global-address policy enforcement.

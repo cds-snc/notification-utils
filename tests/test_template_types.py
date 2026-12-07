@@ -236,6 +236,27 @@ def test_fip_brand_logo_uses_intrinsic_width_and_configurable_height(renderer, f
 
 
 @pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])
+def test_fip_brand_logo_defaults_to_36px_high(renderer):
+    email = BeautifulSoup(
+        str(
+            renderer(
+                {"content": "hello world", "subject": ""},
+                fip_banner_english=False,
+                brand_logo="logo.png",
+                brand_name="Example",
+                branding_type="fip",
+            )
+        ),
+        features="html.parser",
+    )
+
+    logo = email.find("img", alt="Example")
+    assert logo is not None
+    assert logo["height"] == "36"
+    assert "height: 36px" in logo["style"]
+
+
+@pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])
 def test_non_fip_brand_ignores_fip_logo_height(renderer):
     email = BeautifulSoup(
         str(
