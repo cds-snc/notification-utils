@@ -5,6 +5,8 @@ import pytest
 import requests_mock
 from flask import Flask
 
+pytest_plugins = ("tests.safe_https.support",)
+
 
 class FakeService:
     id = "1234"
