@@ -403,7 +403,11 @@ def test_validate_maps_unexpected_resolver_errors_to_dns_resolution_failed():
         validate("https://callback.example/hook", resolver=resolver)
 
     assert error.value.code == DNS_RESOLUTION_FAILED
-    assert error.value.details == {"exception_type": "RuntimeError"}
+    assert error.value.details == {
+        "exception_type": "RuntimeError",
+        "hostname": "callback.example",
+        "port": 443,
+    }
     assert "secret" not in repr(error.value.details)
     assert error.value.__cause__ is None
 

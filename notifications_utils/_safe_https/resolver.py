@@ -78,7 +78,11 @@ class SystemAddressResolver:
                 proto=socket.IPPROTO_TCP,
             )
         except (OSError, ValueError) as error:
-            raise _transport_error(DNS_RESOLUTION_FAILED, error) from None
+            raise _transport_error(
+                DNS_RESOLUTION_FAILED,
+                error,
+                details={"hostname": hostname, "port": port},
+            ) from None
 
         addresses: list[ResolvedAddress] = []
         try:
@@ -87,7 +91,11 @@ class SystemAddressResolver:
                 if address is not None:
                     addresses.append(address)
         except (TypeError, ValueError, HTTPSSecurityError) as error:
-            raise _transport_error(DNS_RESOLUTION_FAILED, error) from None
+            raise _transport_error(
+                DNS_RESOLUTION_FAILED,
+                error,
+                details={"hostname": hostname, "port": port},
+            ) from None
 
         unique_addresses = tuple(dict.fromkeys(addresses))
         if not unique_addresses:
@@ -106,7 +114,11 @@ def _resolve_and_validate(
     except HTTPSSecurityError:
         raise
     except Exception as error:
-        raise _transport_error(DNS_RESOLUTION_FAILED, error) from None
+        raise _transport_error(
+            DNS_RESOLUTION_FAILED,
+            error,
+            details={"hostname": hostname, "port": port},
+        ) from None
     if not addresses:
         raise HTTPSTransportError(DNS_NO_ADDRESSES)
     return validate_resolved_addresses(addresses)

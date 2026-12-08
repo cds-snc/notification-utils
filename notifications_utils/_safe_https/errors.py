@@ -123,6 +123,15 @@ def _policy_error(code: str, **details: object) -> HTTPSPolicyError:
     return HTTPSPolicyError(code, details=details)
 
 
-def _transport_error(code: str, error: BaseException, *, retryable: bool = True) -> HTTPSTransportError:
+def _transport_error(
+    code: str,
+    error: BaseException,
+    *,
+    retryable: bool = True,
+    details: Mapping[str, object] | None = None,
+) -> HTTPSTransportError:
     """Build a redacted transport error from an underlying exception."""
-    return HTTPSTransportError(code, retryable=retryable, details={"exception_type": type(error).__name__})
+    error_details: dict[str, object] = {"exception_type": type(error).__name__}
+    if details:
+        error_details.update(details)
+    return HTTPSTransportError(code, retryable=retryable, details=error_details)
