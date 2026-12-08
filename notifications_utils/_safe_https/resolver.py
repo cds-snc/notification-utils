@@ -99,7 +99,10 @@ class SystemAddressResolver:
 
         unique_addresses = tuple(dict.fromkeys(addresses))
         if not unique_addresses:
-            raise HTTPSTransportError(DNS_NO_ADDRESSES)
+            raise HTTPSTransportError(
+                DNS_NO_ADDRESSES,
+                details={"hostname": hostname, "port": port},
+            )
         return unique_addresses
 
 

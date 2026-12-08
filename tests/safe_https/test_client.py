@@ -140,6 +140,10 @@ def test_system_resolver_maps_empty_answers_to_transport_error(monkeypatch):
 
     assert error.value.code == DNS_NO_ADDRESSES
     assert error.value.retryable is True
+    assert error.value.details == {
+        "hostname": "callback.example",
+        "port": 443,
+    }
 
 
 def test_socket_connector_connects_to_numeric_validated_sockaddr(monkeypatch):
