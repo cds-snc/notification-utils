@@ -85,6 +85,13 @@ class HTTPSSecurityError(Exception):
         self.details = MappingProxyType(dict(details or {}))
         super().__init__(code)
 
+    def __str__(self) -> str:
+        """Return the error code with its redacted structured context."""
+        if not self.details:
+            return self.code
+        context = ", ".join(f"{key}={value!r}" for key, value in self.details.items())
+        return f"{self.code} ({context})"
+
 
 class HTTPSPolicyError(HTTPSSecurityError):
     """A permanent refusal caused by URL, host, address, or request policy.
@@ -123,6 +130,15 @@ def _policy_error(code: str, **details: object) -> HTTPSPolicyError:
     return HTTPSPolicyError(code, details=details)
 
 
-def _transport_error(code: str, error: BaseException, *, retryable: bool = True) -> HTTPSTransportError:
+def _transport_error(
+    code: str,
+    error: BaseException,
+    *,
+    retryable: bool = True,
+    details: Mapping[str, object] | None = None,
+) -> HTTPSTransportError:
     """Build a redacted transport error from an underlying exception."""
-    return HTTPSTransportError(code, retryable=retryable, details={"exception_type": type(error).__name__})
+    error_details: dict[str, object] = {"exception_type": type(error).__name__}
+    if details:
+        error_details.update(details)
+    return HTTPSTransportError(code, retryable=retryable, details=error_details)

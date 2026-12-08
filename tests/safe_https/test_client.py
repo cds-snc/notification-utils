@@ -124,7 +124,11 @@ def test_system_resolver_maps_dns_failures_to_transport_error(monkeypatch):
     assert error.value.code == DNS_RESOLUTION_FAILED
     assert error.value.category == "transport"
     assert error.value.retryable is True
-    assert error.value.details == {"exception_type": "gaierror"}
+    assert error.value.details == {
+        "exception_type": "gaierror",
+        "hostname": "callback.example",
+        "port": 443,
+    }
     assert "secret host detail" not in str(error.value)
 
 
@@ -136,6 +140,10 @@ def test_system_resolver_maps_empty_answers_to_transport_error(monkeypatch):
 
     assert error.value.code == DNS_NO_ADDRESSES
     assert error.value.retryable is True
+    assert error.value.details == {
+        "hostname": "callback.example",
+        "port": 443,
+    }
 
 
 def test_socket_connector_connects_to_numeric_validated_sockaddr(monkeypatch):
@@ -365,7 +373,11 @@ def test_safe_client_maps_dns_failure_without_leaking_error_text(fake_http):
         harness.client.request("POST", "https://callback.example/hook", body=b"secret body")
 
     assert error.value.code == DNS_RESOLUTION_FAILED
-    assert error.value.details == {"exception_type": "RuntimeError"}
+    assert error.value.details == {
+        "exception_type": "RuntimeError",
+        "hostname": "callback.example",
+        "port": 443,
+    }
     assert "Bearer" not in str(error.value)
     assert "secret" not in repr(error.value.details)
     assert error.value.__cause__ is None
@@ -1519,7 +1531,11 @@ def test_system_resolver_maps_malformed_records_to_transport_error(monkeypatch, 
 
     assert error.value.code == DNS_RESOLUTION_FAILED
     assert error.value.retryable is True
-    assert error.value.details == {"exception_type": exception_type}
+    assert error.value.details == {
+        "exception_type": exception_type,
+        "hostname": "callback.example",
+        "port": 443,
+    }
 
 
 def test_system_resolver_maps_value_errors_from_getaddrinfo(monkeypatch):
@@ -1532,7 +1548,11 @@ def test_system_resolver_maps_value_errors_from_getaddrinfo(monkeypatch):
         SystemAddressResolver().resolve("callback.example", 443)
 
     assert error.value.code == DNS_RESOLUTION_FAILED
-    assert error.value.details == {"exception_type": "ValueError"}
+    assert error.value.details == {
+        "exception_type": "ValueError",
+        "hostname": "callback.example",
+        "port": 443,
+    }
 
 
 def test_system_resolver_ignores_non_internet_address_families(monkeypatch):

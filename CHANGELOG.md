@@ -1,5 +1,10 @@
 # Changelog
 
+## 54.3.3 - 2026-12-08
+
+- Improved safe HTTPS DNS-resolution errors with the failing hostname and port in structured details and redacted exception output.
+- Added safe HTTPS error-context formatting while continuing to exclude raw URLs and underlying resolver messages.
+
 ## 54.3.2 - 2026-12-04
 
 - Bumped the library version to 54.3.2 and updated the Waffles action to use the matching package version.
