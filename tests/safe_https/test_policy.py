@@ -408,6 +408,7 @@ def test_validate_maps_unexpected_resolver_errors_to_dns_resolution_failed():
         "hostname": "callback.example",
         "port": 443,
     }
+    assert str(error.value) == ("dns_resolution_failed (exception_type='RuntimeError', hostname='callback.example', port=443)")
     assert "secret" not in repr(error.value.details)
     assert error.value.__cause__ is None
 

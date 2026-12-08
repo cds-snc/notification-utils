@@ -85,6 +85,13 @@ class HTTPSSecurityError(Exception):
         self.details = MappingProxyType(dict(details or {}))
         super().__init__(code)
 
+    def __str__(self) -> str:
+        """Return the error code with its redacted structured context."""
+        if not self.details:
+            return self.code
+        context = ", ".join(f"{key}={value!r}" for key, value in self.details.items())
+        return f"{self.code} ({context})"
+
 
 class HTTPSPolicyError(HTTPSSecurityError):
     """A permanent refusal caused by URL, host, address, or request policy.
