@@ -40,6 +40,8 @@ def test_contains_link(content):
         "((lien))",
         "((url_de_connexion))",
         "((lien_se_connecter))",
+        "((anything_url)) world happiness",
+        "((URL)) happy",
     ],
 )
 def test_contains_link_variable(content):
