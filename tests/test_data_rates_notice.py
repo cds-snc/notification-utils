@@ -59,6 +59,8 @@ def test_split_data_rates_notice(notice_key):
         ("", ("", None)),
         ("Hello ((name))", ("Hello ((name))", None)),
         ("Data rates apply. Then something else", ("Data rates apply. Then something else", None)),
+        ("Data rates apply.", ("Data rates apply.", None)),
+        ("This message ends with a sentence: Data rates apply.", ("This message ends with a sentence: Data rates apply.", None)),
     ],
 )
 def test_split_data_rates_notice_without_notice(content, expected):

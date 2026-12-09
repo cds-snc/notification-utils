@@ -46,8 +46,9 @@ def split_data_rates_notice(content):
     stripped = (content or "").rstrip()
     # Check longest notices first so a bilingual notice is not mistaken for a single-language one
     for key, notice in sorted(DATA_RATES_NOTICES.items(), key=lambda item: len(item[1]), reverse=True):
-        if stripped.endswith(notice):
-            return stripped[: -len(notice)].rstrip(), key
+        suffix = f"{DATA_RATES_NOTICE_SEPARATOR}{notice}"
+        if stripped.endswith(suffix):
+            return stripped[: -len(suffix)].rstrip(), key
     return content or "", None
 
 
