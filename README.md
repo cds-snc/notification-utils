@@ -8,6 +8,7 @@ Provides logging utils etc.
 This is a [python](https://www.python.org/) application.
 
 #### Python version
+
 This is a python 3 application. It has not been run against any version of python 2.x
 
     brew install python3
