@@ -3,6 +3,7 @@ from notifications_utils.data_rates_notice import (
     DATA_RATES_NOTICES,
     add_data_rates_notice,
     contains_link,
+    contains_link_variable,
     split_data_rates_notice,
 )
 
@@ -25,6 +26,30 @@ from notifications_utils.data_rates_notice import (
 )
 def test_contains_link(content):
     assert contains_link(content)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "((url))",
+        "((website_login))",
+        "((link))",
+        "((login))",
+        "((site_web))",
+        "((site_internet))",
+        "((lien))",
+        "((url_de_connexion))",
+        "((lien_se_connecter))",
+    ],
+)
+def test_contains_link_variable(content):
+    assert contains_link_variable(content)
+    assert contains_link(content)
+
+
+@pytest.mark.parametrize("content", ["((name))", "((opposite))", "website_login", "Please log in to the website"])
+def test_does_not_contain_link_variable(content):
+    assert not contains_link_variable(content)
 
 
 @pytest.mark.parametrize(

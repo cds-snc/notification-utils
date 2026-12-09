@@ -35,10 +35,20 @@ LINK_REGEX = re.compile(
     rf"|(?<![\w@.-])(?:{_DOMAIN_LABEL}\.)+(?:{'|'.join(LINK_TLDS)})(?![\w-])",
     re.IGNORECASE,
 )
+_LINK_VARIABLE_KEYWORDS = ("url", "website", "link", "login", "site", "lien", "connexion", "connecter")
+_LINK_VARIABLE_REGEX = re.compile(
+    rf"\(\([^)]*(?<![a-z0-9])(?:{'|'.join(_LINK_VARIABLE_KEYWORDS)})(?![a-z0-9])[^)]*\)\)",
+    re.IGNORECASE,
+)
+
+
+def contains_link_variable(content):
+    return bool(_LINK_VARIABLE_REGEX.search(content or ""))
 
 
 def contains_link(content):
-    return bool(LINK_REGEX.search(content or ""))
+    content = content or ""
+    return bool(LINK_REGEX.search(content) or contains_link_variable(content))
 
 
 def split_data_rates_notice(content):
