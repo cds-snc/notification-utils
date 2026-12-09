@@ -55,7 +55,7 @@ checked on staging before it reaches production. To change the default branding:
    bumps the version.
 2. The reviewer visually compares the new branding images to the old ones (GitHub shows image diffs) and approves
    if they look good.
-3. Merge the PR to `main` and push the version tag (`scripts/push-tag.sh`).
+3. Merge the PR to `main`; the automated release workflow creates the version tag and GitHub release.
 4. Terraform uploads the new files to the staging S3 asset bucket the next time a PR is merged to `main` in
    notification-api or notification-admin. Nothing references the new files yet, so emails are unchanged.
 5. Terraform uploads the new files to the production S3 asset bucket with the next production release.
