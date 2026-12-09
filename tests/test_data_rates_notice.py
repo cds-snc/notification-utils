@@ -1,0 +1,81 @@
+import pytest
+from notifications_utils.data_rates_notice import (
+    DATA_RATES_NOTICES,
+    add_data_rates_notice,
+    contains_link,
+    split_data_rates_notice,
+)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Go to https://canada.ca",
+        "Go to http://canada.ca/en",
+        "Go to example.com",
+        "Go to www.example.com",
+        "Visit WWW.EXAMPLE.COM.",
+        "See canada.ca/en/services for details",
+        "Apply at (forms.gc.ca)",
+        "Visit travel.gc.ca or quebec.qc.ca",
+        "Check status.example.org, then reply",
+        "Book at my-clinic.health.ca:8443/book",
+        "Download the app at notify.dev",
+    ],
+)
+def test_contains_link(content):
+    assert contains_link(content)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        None,
+        "Hello ((name))",
+        "Email us at help@example.com",
+        "Hello.World",
+        "Meet Mr.Smith at 3 p.m., e.g. near St.John",
+        "Version 1.5 costs $2.99",
+        "Open report.pdf",
+        "Your code is ABC.DEF123",
+        "Please.do reply",
+    ],
+)
+def test_does_not_contain_link(content):
+    assert not contains_link(content)
+
+
+@pytest.mark.parametrize("notice_key", DATA_RATES_NOTICES.keys())
+def test_split_data_rates_notice(notice_key):
+    content = f"Go to canada.ca\n\n{DATA_RATES_NOTICES[notice_key]}\n"
+    assert split_data_rates_notice(content) == ("Go to canada.ca", notice_key)
+
+
+@pytest.mark.parametrize(
+    "content, expected",
+    [
+        (None, ("", None)),
+        ("", ("", None)),
+        ("Hello ((name))", ("Hello ((name))", None)),
+        ("Data rates apply. Then something else", ("Data rates apply. Then something else", None)),
+    ],
+)
+def test_split_data_rates_notice_without_notice(content, expected):
+    assert split_data_rates_notice(content) == expected
+
+
+@pytest.mark.parametrize("notice_key", DATA_RATES_NOTICES.keys())
+def test_add_data_rates_notice(notice_key):
+    assert add_data_rates_notice("Go to canada.ca  \n", notice_key) == (f"Go to canada.ca\n\n{DATA_RATES_NOTICES[notice_key]}")
+
+
+@pytest.mark.parametrize("notice_key", [None, "none", "unknown"])
+def test_add_data_rates_notice_without_notice(notice_key):
+    assert add_data_rates_notice("Go to canada.ca", notice_key) == "Go to canada.ca"
+
+
+@pytest.mark.parametrize("notice_key", DATA_RATES_NOTICES.keys())
+def test_add_then_split_data_rates_notice_round_trips(notice_key):
+    content = add_data_rates_notice("Hello ((name))", notice_key)
+    assert split_data_rates_notice(content) == ("Hello ((name))", notice_key)

@@ -1,5 +1,9 @@
 # Changelog
 
+## 54.4.0 - 2026-12-09
+
+- Added `notifications_utils.data_rates_notice`, moved from notification-admin so the API can share it. It provides the SMS data rates notices, `contains_link`, `split_data_rates_notice` and `add_data_rates_notice`.
+
 ## 54.3.3 - 2026-12-08
 
 - Improved safe HTTPS DNS-resolution errors with the failing hostname and port in structured details and redacted exception output.
