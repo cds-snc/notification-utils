@@ -7,7 +7,7 @@ The selected note is stored at the end of the template content.
 import re
 
 DATA_RATES_NOTICE_NONE = "none"
-DATA_RATES_NOTICE_DEFAULT = "en_fr"
+DATA_RATES_NOTICE_DEFAULT = "none"
 DATA_RATES_NOTICES = {
     "en_fr": "Data rates apply. Frais de données s'appliquent.",
     "fr_en": "Frais de données s'appliquent. Data rates apply.",
