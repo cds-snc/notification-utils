@@ -107,6 +107,12 @@ def test_add_data_rates_notice_replaces_existing_notice(existing_notice_key, not
     assert add_data_rates_notice(content, notice_key) == expected
 
 
+@pytest.mark.parametrize("notice_key", DATA_RATES_NOTICES.keys())
+def test_add_data_rates_notice_leaves_same_notice_unchanged(notice_key):
+    content = f"Go to canada.ca\n\n{DATA_RATES_NOTICES[notice_key]}\n "
+    assert add_data_rates_notice(content, notice_key) == content
+
+
 @pytest.mark.parametrize("existing_notice_key", DATA_RATES_NOTICES.keys())
 def test_add_data_rates_notice_preserves_notice_text_in_body(existing_notice_key):
     content = f"Data rates info: {DATA_RATES_NOTICES[existing_notice_key]} More information follows."

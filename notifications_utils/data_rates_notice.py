@@ -66,5 +66,8 @@ def add_data_rates_notice(body, notice_key):
     notice = DATA_RATES_NOTICES.get(notice_key)
     if not notice:
         return body
-    body, _ = split_data_rates_notice(body)
+    original_body = body
+    body, existing_notice_key = split_data_rates_notice(body)
+    if existing_notice_key == notice_key:
+        return original_body
     return f"{body.rstrip()}{DATA_RATES_NOTICE_SEPARATOR}{notice}"
