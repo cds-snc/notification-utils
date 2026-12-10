@@ -99,9 +99,37 @@ def test_add_data_rates_notice(notice_key):
     assert add_data_rates_notice("Go to canada.ca  \n", notice_key) == (f"Go to canada.ca\n\n{DATA_RATES_NOTICES[notice_key]}")
 
 
+@pytest.mark.parametrize("existing_notice_key", DATA_RATES_NOTICES.keys())
+@pytest.mark.parametrize("notice_key", DATA_RATES_NOTICES.keys())
+def test_add_data_rates_notice_replaces_existing_notice(existing_notice_key, notice_key):
+    content = f"Go to canada.ca\n\n{DATA_RATES_NOTICES[existing_notice_key]}"
+    expected = f"Go to canada.ca\n\n{DATA_RATES_NOTICES[notice_key]}"
+    assert add_data_rates_notice(content, notice_key) == expected
+
+
+@pytest.mark.parametrize("existing_notice_key", DATA_RATES_NOTICES.keys())
+def test_add_data_rates_notice_preserves_notice_text_in_body(existing_notice_key):
+    content = f"Data rates info: {DATA_RATES_NOTICES[existing_notice_key]} More information follows."
+    expected = f"{content}\n\n{DATA_RATES_NOTICES['en']}"
+    assert add_data_rates_notice(content, "en") == expected
+
+
 @pytest.mark.parametrize("notice_key", [None, "none", "unknown"])
 def test_add_data_rates_notice_without_notice(notice_key):
     assert add_data_rates_notice("Go to canada.ca", notice_key) == "Go to canada.ca"
+
+
+@pytest.mark.parametrize("existing_notice_key", DATA_RATES_NOTICES.keys())
+@pytest.mark.parametrize("notice_key", [None, "none", "unknown"])
+def test_add_data_rates_notice_without_new_key_preserves_existing_notice(existing_notice_key, notice_key):
+    content = f"Go to canada.ca\n\n{DATA_RATES_NOTICES[existing_notice_key]}"
+    assert add_data_rates_notice(content, notice_key) == content
+
+
+def test_add_data_rates_notice_preserves_natural_body_ending_with_notice():
+    body = "Data rates apply."
+    expected = f"{body}\n\n{DATA_RATES_NOTICES['fr']}"
+    assert add_data_rates_notice(body, "fr") == expected
 
 
 @pytest.mark.parametrize("notice_key", DATA_RATES_NOTICES.keys())
