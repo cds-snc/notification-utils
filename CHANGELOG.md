@@ -1,8 +1,13 @@
 # Changelog
 
-## 54.4.0 - 2026-12-04
+## 54.5.0 - 2026-12-04
 
 - Added the `fip` email branding type. `HTMLEmailTemplate` and `EmailPreviewTemplate` accept `branding_type`. When `branding_type == "fip"`, the brand logo (a generated PNG on a 1680px wide artboard, 3× the email content width) is shown 560px wide with `height: auto`, scaling down on narrow screens, with no brand colour border or background, instead of the custom logo layouts.
+
+## 54.4.0 - 2026-12-09
+
+- Added `notifications_utils.data_rates_notice`, moved from notification-admin so the API can share it. It provides the SMS data rates notices, `contains_link`, `split_data_rates_notice` and `add_data_rates_notice`.
+
 ## 54.3.3 - 2026-12-08
 
 - Improved safe HTTPS DNS-resolution errors with the failing hostname and port in structured details and redacted exception output.
