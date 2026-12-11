@@ -397,7 +397,6 @@ class HTMLEmailTemplate(WithSubjectTemplate):
         alt_text_fr=None,
         asset_domain=None,
         branding_type=None,
-        fip_logo_height=36,
         show_header=None,
         show_footer=None,
         enable_inline_images=False,
@@ -416,7 +415,6 @@ class HTMLEmailTemplate(WithSubjectTemplate):
         self.alt_text_fr = alt_text_fr
         self.asset_domain = asset_domain or DEFAULT_ASSET_DOMAIN
         self.branding_type = branding_type
-        self.fip_logo_height = fip_logo_height
         self.enable_inline_images = enable_inline_images
         self.show_header = show_header
         self.show_footer = show_footer
@@ -472,7 +470,6 @@ class HTMLEmailTemplate(WithSubjectTemplate):
                 "alt_text_en": self.alt_text_en,
                 "alt_text_fr": self.alt_text_fr,
                 "branding_type": self.branding_type,
-                "fip_logo_height": self.fip_logo_height,
                 "show_header": self.show_header,
                 "show_footer": (
                     self.show_footer
@@ -528,7 +525,6 @@ class EmailPreviewTemplate(WithSubjectTemplate):
         alt_text_fr=None,
         user_language="en",
         branding_type=None,
-        fip_logo_height=36,
         show_header=None,
         show_footer=None,
     ):
@@ -554,7 +550,6 @@ class EmailPreviewTemplate(WithSubjectTemplate):
         self.alt_text_en = alt_text_en
         self.alt_text_fr = alt_text_fr
         self.branding_type = branding_type
-        self.fip_logo_height = fip_logo_height
         self.user_language = user_language
         self.show_header = show_header
         self.show_footer = show_footer
@@ -587,7 +582,6 @@ class EmailPreviewTemplate(WithSubjectTemplate):
                     "alt_text_en": self.alt_text_en,
                     "alt_text_fr": self.alt_text_fr,
                     "branding_type": self.branding_type,
-                    "fip_logo_height": self.fip_logo_height,
                     "show_header": self.show_header,
                     "show_footer": (
                         self.show_footer

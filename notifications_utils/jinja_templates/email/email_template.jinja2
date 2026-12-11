@@ -53,10 +53,12 @@
 >
   <tr>
     <td style="padding: 15px 10px;">
+      {# Generated FIP logos are 3x PNGs on a 1680px wide artboard, so they always
+         fill the 560px content width; height follows from the artwork. #}
       <img
         src="{{ brand_logo }}"
-        height="{{ fip_logo_height }}"
-        style="display: block; border: 0; width: auto; height: {{ fip_logo_height }}px; max-width: 100%;"
+        width="560"
+        style="display: block; border: 0; width: 100%; max-width: 560px; height: auto;"
         alt="{% if alt_text_en %}{{ alt_text_en }} / {{ alt_text_fr }}{% else -%}{{ brand_name }}{%- endif %}"
       />
     </td>
