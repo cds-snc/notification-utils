@@ -8,7 +8,7 @@ import pytest
 from bs4 import BeautifulSoup
 from freezegun import freeze_time
 from markupsafe import Markup
-from notifications_utils.email_assets import email_asset_urls
+from notifications_utils.email_assets import email_asset_urls, embedded_email_asset_urls, embedded_email_assets
 from notifications_utils.formatters import unlink_govuk_escaped
 from notifications_utils.template import (
     EmailPreviewTemplate,
@@ -87,6 +87,33 @@ def test_custom_asset_domain(renderer, lang, asset_domain):
         assert urls["1x1-ffffff.png"] in email
     if asset_domain:
         assert "assets.notification.canada.ca" not in email
+
+
+@pytest.mark.parametrize("lang", ["en", "fr"])
+def test_html_email_embeds_branding_images(lang):
+    email = str(
+        HTMLEmailTemplate(
+            {"content": "hello world", "subject": ""},
+            fip_banner_english=lang == "en",
+            fip_banner_french=lang == "fr",
+            embed_email_assets=True,
+        )
+    )
+
+    cid_urls = embedded_email_asset_urls()
+    for name in (f"gc-logo-{lang}.png", "canada-logo.png"):
+        assert f'src="{cid_urls[name]}"' in email
+        assert ASSET_URLS[name] not in email
+    # Referenced from CSS, so it stays linked
+    assert ASSET_URLS["1x1-ffffff.png"] in email
+    assert [image["name"] for image in embedded_email_assets(email)] == ["canada-logo.png", f"gc-logo-{lang}.png"]
+
+
+def test_html_email_does_not_embed_branding_images_by_default():
+    email = str(HTMLEmailTemplate({"content": "hello world", "subject": ""}))
+
+    assert "cid:" not in email
+    assert embedded_email_assets(email) == []
 
 
 @pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])
