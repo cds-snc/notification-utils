@@ -4,8 +4,8 @@ from datetime import datetime
 from html import unescape
 from os import path
 
-from flask import Markup
 from jinja2 import Environment, FileSystemLoader
+from markupsafe import Markup
 
 from notifications_utils import EMAIL_CHAR_COUNT_LIMIT, SMS_CHAR_COUNT_LIMIT, TEMPLATE_NAME_CHAR_COUNT_LIMIT
 from notifications_utils.columns import Columns
@@ -17,6 +17,7 @@ from notifications_utils.formatters import (
     add_rtl_divs,
     add_trailing_newline,
     autolink_sms,
+    escape_backticks,
     escape_html,
     escape_lang_tags,
     escape_rtl_tags,
@@ -339,12 +340,13 @@ class WithSubjectTemplate(Template):
 class PlainTextEmailTemplate(WithSubjectTemplate):
     def __str__(self):
         return (
-            Take(Field(self.content, self.values, html="passthrough", markdown_lists=True))
+            Take(Field(escape_backticks(self.content), self.values, html="passthrough", markdown_lists=True))
             .then(unlink_govuk_escaped)
             .then(strip_unsupported_characters)
             .then(remove_language_divs)
             .then(remove_rtl_divs)
             .then(add_trailing_newline)
+            .then(escape_backticks)
             .then(notify_plain_text_email_markdown)
             .then(do_nice_typography)
             .then(unescape)
@@ -369,6 +371,7 @@ class PlainTextEmailTemplate(WithSubjectTemplate):
 
 
 class HTMLEmailTemplate(WithSubjectTemplate):
+    supports_inline_images = True
     # Instantiate with regular jinja for test mocking (tests expect this to exist before init)
     jinja_template = template_env.get_template("email/email_template.jinja2")
 
@@ -393,6 +396,9 @@ class HTMLEmailTemplate(WithSubjectTemplate):
         alt_text_en=None,
         alt_text_fr=None,
         asset_domain=None,
+        show_header=None,
+        show_footer=None,
+        enable_inline_images=False,
     ):
         super().__init__(template, values, jinja_path=jinja_path)
         self.fip_banner_english = fip_banner_english
@@ -407,6 +413,9 @@ class HTMLEmailTemplate(WithSubjectTemplate):
         self.alt_text_en = alt_text_en
         self.alt_text_fr = alt_text_fr
         self.asset_domain = asset_domain or DEFAULT_ASSET_DOMAIN
+        self.enable_inline_images = enable_inline_images
+        self.show_header = show_header
+        self.show_footer = show_footer
         self.text_direction_rtl = template.get("text_direction_rtl", False)
 
         # set this again to make sure the correct either utils / downstream local jinja is used
@@ -419,7 +428,7 @@ class HTMLEmailTemplate(WithSubjectTemplate):
         return " ".join(
             Take(
                 Field(
-                    self.content,
+                    escape_backticks(self.content),
                     self.values,
                     html="strip" if self.allow_html else "escape",
                     markdown_lists=True,
@@ -428,10 +437,12 @@ class HTMLEmailTemplate(WithSubjectTemplate):
             .then(unlink_govuk_escaped)
             .then(strip_unsupported_characters)
             .then(add_trailing_newline)
+            .then(escape_backticks)
             .then(notify_email_preheader_markdown)
             .then(remove_language_divs)
             .then(remove_rtl_divs)
             .then(do_nice_typography)
+            .then(str.replace, "&#96;", "`")
             .split()
         )[: self.PREHEADER_LENGTH_IN_CHARACTERS].strip()
 
@@ -439,7 +450,12 @@ class HTMLEmailTemplate(WithSubjectTemplate):
         return self.jinja_template.render(
             {
                 "subject": self.subject,
-                "body": get_html_email_body(self.content, self.values, html="passthrough" if self.allow_html else "escape"),
+                "body": get_html_email_body(
+                    self.content,
+                    self.values,
+                    html="passthrough" if self.allow_html else "escape",
+                    enable_inline_images=self.enable_inline_images,
+                ),
                 "preheader": self.preheader,
                 "fip_banner_english": self.fip_banner_english,
                 "fip_banner_french": self.fip_banner_french,
@@ -451,6 +467,12 @@ class HTMLEmailTemplate(WithSubjectTemplate):
                 "brand_name": self.brand_name,
                 "alt_text_en": self.alt_text_en,
                 "alt_text_fr": self.alt_text_fr,
+                "show_header": self.show_header,
+                "show_footer": (
+                    self.show_footer
+                    if self.show_footer is not None
+                    else self.fip_banner_english or self.fip_banner_french or self.brand_name == "canada.ca-fr"
+                ),
                 "text_direction_rtl": self.text_direction_rtl,
                 "email_asset_urls": email_asset_urls(self.asset_domain),
             }
@@ -499,6 +521,8 @@ class EmailPreviewTemplate(WithSubjectTemplate):
         alt_text_en=None,
         alt_text_fr=None,
         user_language="en",
+        show_header=None,
+        show_footer=None,
     ):
         super().__init__(
             template,
@@ -522,6 +546,8 @@ class EmailPreviewTemplate(WithSubjectTemplate):
         self.alt_text_en = alt_text_en
         self.alt_text_fr = alt_text_fr
         self.user_language = user_language
+        self.show_header = show_header
+        self.show_footer = show_footer
         self.text_direction_rtl = template.get("text_direction_rtl", False)
 
     def __str__(self):
@@ -550,6 +576,12 @@ class EmailPreviewTemplate(WithSubjectTemplate):
                     "email_asset_urls": email_asset_urls(self.asset_domain),
                     "alt_text_en": self.alt_text_en,
                     "alt_text_fr": self.alt_text_fr,
+                    "show_header": self.show_header,
+                    "show_footer": (
+                        self.show_footer
+                        if self.show_footer is not None
+                        else self.fip_banner_english or self.fip_banner_french or self.brand_name == "canada.ca-fr"
+                    ),
                     "text_direction_rtl": self.text_direction_rtl,
                 }
             )
@@ -727,7 +759,7 @@ class LetterPreviewTemplate(WithSubjectTemplate):
         return (
             Take(
                 Field(
-                    strip_dvla_markup(self.content),
+                    strip_dvla_markup(escape_backticks(self.content)),
                     self.values,
                     html="escape",
                     markdown_lists=True,
@@ -736,6 +768,7 @@ class LetterPreviewTemplate(WithSubjectTemplate):
             )
             .then(strip_pipes)
             .then(add_trailing_newline)
+            .then(escape_backticks)
             .then(notify_letter_preview_markdown)
             .then(do_nice_typography)
             .then(replace_hyphens_with_non_breaking_hyphens)
@@ -846,7 +879,9 @@ def count_sms_character_units(content):
     return sum(2 if c in _GSM_EXTENDED_CHARS else 1 for c in content)
 
 
-def get_html_email_body(template_content, template_values, redact_missing_personalisation=False, html="escape"):
+def get_html_email_body(
+    template_content, template_values, redact_missing_personalisation=False, html="escape", enable_inline_images=False
+):
     if html == "passthrough" and check_if_string_contains_valid_html(template_content) != []:
         # template_content contains invalid html, so escape it
         html = "escape"
@@ -854,17 +889,20 @@ def get_html_email_body(template_content, template_values, redact_missing_person
     return (
         Take(
             Field(
-                template_content,
+                escape_backticks(template_content),
                 template_values,
                 html=html,
                 markdown_lists=True,
                 redact_missing_personalisation=redact_missing_personalisation,
                 markdown_renderer=_render_conditional_email_markdown,
+                render_inline_images=enable_inline_images,
             )
         )
         .then(unlink_govuk_escaped)
         .then(strip_unsupported_characters)
         .then(add_trailing_newline)
+        # Field can introduce backticks through personalisation; entities are safe to encode again.
+        .then(escape_backticks)
         .then(escape_lang_tags)
         .then(escape_rtl_tags)
         .then(notify_email_markdown)
