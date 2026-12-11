@@ -9,7 +9,7 @@ from markupsafe import Markup
 
 from notifications_utils import EMAIL_CHAR_COUNT_LIMIT, SMS_CHAR_COUNT_LIMIT, TEMPLATE_NAME_CHAR_COUNT_LIMIT
 from notifications_utils.columns import Columns
-from notifications_utils.email_assets import DEFAULT_ASSET_DOMAIN, email_asset_urls
+from notifications_utils.email_assets import DEFAULT_ASSET_DOMAIN, email_asset_urls, embedded_email_asset_urls
 from notifications_utils.field import Field
 from notifications_utils.formatters import (
     add_language_divs,
@@ -372,6 +372,7 @@ class PlainTextEmailTemplate(WithSubjectTemplate):
 
 class HTMLEmailTemplate(WithSubjectTemplate):
     supports_inline_images = True
+    supports_embedded_email_assets = True
     # Instantiate with regular jinja for test mocking (tests expect this to exist before init)
     jinja_template = template_env.get_template("email/email_template.jinja2")
 
@@ -399,6 +400,7 @@ class HTMLEmailTemplate(WithSubjectTemplate):
         show_header=None,
         show_footer=None,
         enable_inline_images=False,
+        embed_email_assets=False,
     ):
         super().__init__(template, values, jinja_path=jinja_path)
         self.fip_banner_english = fip_banner_english
@@ -414,6 +416,9 @@ class HTMLEmailTemplate(WithSubjectTemplate):
         self.alt_text_fr = alt_text_fr
         self.asset_domain = asset_domain or DEFAULT_ASSET_DOMAIN
         self.enable_inline_images = enable_inline_images
+        # When True, GC branding images are rendered as cid: references. Callers must attach the
+        # images returned by email_assets.embedded_email_assets(str(template)).
+        self.embed_email_assets = embed_email_assets
         self.show_header = show_header
         self.show_footer = show_footer
         self.text_direction_rtl = template.get("text_direction_rtl", False)
@@ -474,7 +479,11 @@ class HTMLEmailTemplate(WithSubjectTemplate):
                     else self.fip_banner_english or self.fip_banner_french or self.brand_name == "canada.ca-fr"
                 ),
                 "text_direction_rtl": self.text_direction_rtl,
-                "email_asset_urls": email_asset_urls(self.asset_domain),
+                "email_asset_urls": (
+                    embedded_email_asset_urls(self.asset_domain)
+                    if self.embed_email_assets
+                    else email_asset_urls(self.asset_domain)
+                ),
             }
         )
 

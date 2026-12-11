@@ -1,5 +1,10 @@
 # Changelog
 
+## 54.5.0 - 2026-12-11
+
+- Added `HTMLEmailTemplate(embed_email_assets=True)`, which renders the GC branding images (FIP signature and Canada wordmark) as `cid:` references instead of links to the asset domain.
+- Added `email_assets.embedded_email_asset_urls` and `email_assets.embedded_email_assets`. The latter returns the inline image parts to attach for the embedded images an email references.
+
 ## 54.4.0 - 2026-12-09
 
 - Added `notifications_utils.data_rates_notice`, moved from notification-admin so the API can share it. It provides the SMS data rates notices, `contains_link`, `split_data_rates_notice` and `add_data_rates_notice`.
