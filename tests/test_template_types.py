@@ -5,7 +5,7 @@ from time import process_time
 from unittest import mock
 
 import pytest
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from freezegun import freeze_time
 from markupsafe import Markup
 from notifications_utils.email_assets import email_asset_urls
@@ -227,7 +227,7 @@ def test_fip_brand_logo_fills_the_content_width(renderer):
     )
 
     logo = email.find("img", alt="Example")
-    assert logo is not None
+    assert isinstance(logo, Tag)
     assert logo["width"] == "560"
     assert "height" not in logo.attrs
     assert "max-width: 560px" in logo["style"]
@@ -251,7 +251,7 @@ def test_non_fip_brand_logo_keeps_its_height(renderer):
     )
 
     logo = email.find("img", alt="Example")
-    assert logo is not None
+    assert isinstance(logo, Tag)
     if renderer is HTMLEmailTemplate:
         assert logo["height"] == "108"
     else:
