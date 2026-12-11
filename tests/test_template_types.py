@@ -5,7 +5,7 @@ from time import process_time
 from unittest import mock
 
 import pytest
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from freezegun import freeze_time
 from markupsafe import Markup
 from notifications_utils.email_assets import email_asset_urls
@@ -208,6 +208,54 @@ def test_brand_data_shows(brand_logo, brand_text, brand_colour):
         assert brand_text in email
     if brand_colour:
         assert 'bgcolor="{}"'.format(brand_colour) in email
+
+
+@pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])
+def test_fip_brand_logo_fills_the_content_width(renderer):
+    email = BeautifulSoup(
+        str(
+            renderer(
+                {"content": "hello world", "subject": ""},
+                fip_banner_english=False,
+                brand_logo="logo.png",
+                brand_name="Example",
+                branding_type="fip",
+                logo_with_background_colour=True,
+            )
+        ),
+        features="html.parser",
+    )
+
+    logo = email.find("img", alt="Example")
+    assert isinstance(logo, Tag)
+    assert logo["width"] == "560"
+    assert "height" not in logo.attrs
+    assert "max-width: 560px" in logo["style"]
+    assert "height: auto" in logo["style"]
+    assert "border-left" not in str(logo.parent)
+
+
+@pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])
+def test_non_fip_brand_logo_keeps_its_height(renderer):
+    email = BeautifulSoup(
+        str(
+            renderer(
+                {"content": "hello world", "subject": ""},
+                fip_banner_english=False,
+                brand_logo="logo.png",
+                brand_name="Example",
+                branding_type="custom_logo",
+            )
+        ),
+        features="html.parser",
+    )
+
+    logo = email.find("img", alt="Example")
+    assert isinstance(logo, Tag)
+    if renderer is HTMLEmailTemplate:
+        assert logo["height"] == "108"
+    else:
+        assert "height:108px" in logo["style"]
 
 
 @pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])

@@ -396,6 +396,7 @@ class HTMLEmailTemplate(WithSubjectTemplate):
         alt_text_en=None,
         alt_text_fr=None,
         asset_domain=None,
+        branding_type=None,
         show_header=None,
         show_footer=None,
         enable_inline_images=False,
@@ -413,6 +414,7 @@ class HTMLEmailTemplate(WithSubjectTemplate):
         self.alt_text_en = alt_text_en
         self.alt_text_fr = alt_text_fr
         self.asset_domain = asset_domain or DEFAULT_ASSET_DOMAIN
+        self.branding_type = branding_type
         self.enable_inline_images = enable_inline_images
         self.show_header = show_header
         self.show_footer = show_footer
@@ -467,6 +469,7 @@ class HTMLEmailTemplate(WithSubjectTemplate):
                 "brand_name": self.brand_name,
                 "alt_text_en": self.alt_text_en,
                 "alt_text_fr": self.alt_text_fr,
+                "branding_type": self.branding_type,
                 "show_header": self.show_header,
                 "show_footer": (
                     self.show_footer
@@ -521,6 +524,7 @@ class EmailPreviewTemplate(WithSubjectTemplate):
         alt_text_en=None,
         alt_text_fr=None,
         user_language="en",
+        branding_type=None,
         show_header=None,
         show_footer=None,
     ):
@@ -545,6 +549,7 @@ class EmailPreviewTemplate(WithSubjectTemplate):
         self.allow_html = allow_html
         self.alt_text_en = alt_text_en
         self.alt_text_fr = alt_text_fr
+        self.branding_type = branding_type
         self.user_language = user_language
         self.show_header = show_header
         self.show_footer = show_footer
@@ -576,6 +581,7 @@ class EmailPreviewTemplate(WithSubjectTemplate):
                     "email_asset_urls": email_asset_urls(self.asset_domain),
                     "alt_text_en": self.alt_text_en,
                     "alt_text_fr": self.alt_text_fr,
+                    "branding_type": self.branding_type,
                     "show_header": self.show_header,
                     "show_footer": (
                         self.show_footer
