@@ -106,6 +106,30 @@ def test_fip_banner_french(renderer, show_banner):
 
 
 @pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])
+@pytest.mark.parametrize("lang", ["en", "fr"])
+def test_fip_logo_dimensions(renderer, lang):
+    # FIP Design Standard: the signature is shown at its true aspect ratio (562x110 -> 281x55), and the
+    # wordmark is sized so its flag-to-baseline distance equals the signature's flag height (166x65).
+    email = BeautifulSoup(
+        str(
+            renderer(
+                {"content": "hello world", "subject": ""},
+                fip_banner_english=lang == "en",
+                fip_banner_french=lang == "fr",
+            )
+        ),
+        features="html.parser",
+    )
+
+    signature = email.find_all("img", src=ASSET_URLS[f"gc-logo-{lang}.png"])
+    wordmark = email.find_all("img", src=ASSET_URLS["canada-logo.png"])
+    assert len(signature) == 1
+    assert len(wordmark) == 1
+    assert (signature[0]["width"], signature[0]["height"]) == ("281", "55")
+    assert (wordmark[0]["width"], wordmark[0]["height"]) == ("166", "65")
+
+
+@pytest.mark.parametrize("renderer", [HTMLEmailTemplate, EmailPreviewTemplate])
 @pytest.mark.parametrize(
     "header_options, expected_header",
     [
