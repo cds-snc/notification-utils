@@ -8,6 +8,7 @@ Provides logging utils etc.
 This is a [python](https://www.python.org/) application.
 
 #### Python version
+
 This is a python 3 application. It has not been run against any version of python 2.x
 
     brew install python3
@@ -36,6 +37,21 @@ The `./scripts/run_tests.sh` script will run all the tests. [py.test](http://pyt
 Running tests will also apply syntax checking, using [pycodestyle](https://pypi.python.org/pypi/pycodestyle).
 
 Additionally code coverage is checked via pytest-cov:
+
+## Releases
+
+To prepare a release:
+
+1. Bump the version in `pyproject.toml` with one of the following commands:
+   * `make bump-patch-version` for patch releases, such as `54.3.3` to `54.3.4`.
+   * `make bump-minor-version` for minor releases, such as `54.3.3` to `54.4.0`.
+   * `make bump-major-version` for major releases, such as `54.3.3` to `55.0.0`.
+2. Commit the version change and open a pull request.
+3. Merge the pull request to `main`. The [automated release workflow](.github/workflows/release.yml)
+   reads the version from `pyproject.toml`, creates and pushes the matching tag, and creates a GitHub
+   release with generated release notes.
+
+No manual `git tag` or `git push` command is required.
 
 ## Documentation
 
