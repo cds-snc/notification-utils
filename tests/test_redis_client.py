@@ -11,6 +11,7 @@ from notifications_utils.clients.redis import (
     sms_daily_count_cache_key,
 )
 from notifications_utils.clients.redis.redis_client import RedisClient, prepare_value
+from redis.exceptions import WatchError
 
 
 @pytest.fixture(scope="function")
@@ -439,3 +440,33 @@ class TestRedisHashes:
         mocked_redis_client.set_hash_and_expire(key, values, 1)
         mocked_redis_client.redis_store.hmset.assert_called_with(key, {"00000000-0000-0000-0000-000000000000": 10})
         mocked_redis_client.redis_store.expire.assert_called_with(key, 1)
+
+
+class TestRedisLocking:
+    def test_set_nx_returns_true_then_none_when_key_exists(self, better_mocked_redis_client):
+        assert better_mocked_redis_client.set("lock-key", "token-1", ex=60, nx=True) is True
+        assert better_mocked_redis_client.set("lock-key", "token-2", ex=60, nx=True) is None
+        assert better_mocked_redis_client.get("lock-key") == b"token-1"
+
+    def test_delete_if_value_matches_deletes_matching_key(self, better_mocked_redis_client):
+        better_mocked_redis_client.set("lock-key", "token-1", ex=60, nx=True)
+        assert better_mocked_redis_client.delete_if_value_matches("lock-key", "token-1") is True
+        assert better_mocked_redis_client.get("lock-key") is None
+
+    def test_delete_if_value_matches_preserves_mismatched_key(self, better_mocked_redis_client):
+        better_mocked_redis_client.set("lock-key", "token-2", ex=60, nx=True)
+        assert better_mocked_redis_client.delete_if_value_matches("lock-key", "token-1") is False
+        assert better_mocked_redis_client.get("lock-key") == b"token-2"
+
+    def test_delete_if_value_matches_returns_false_for_missing_key(self, better_mocked_redis_client):
+        assert better_mocked_redis_client.delete_if_value_matches("missing-key", "token-1") is False
+
+    def test_delete_if_value_matches_returns_false_on_watch_error(self, better_mocked_redis_client, mocker):
+        pipe = Mock()
+        pipe.__enter__ = Mock(return_value=pipe)
+        pipe.__exit__ = Mock(return_value=False)
+        pipe.get.return_value = b"token-1"
+        pipe.execute.side_effect = WatchError()
+        mocker.patch.object(better_mocked_redis_client.redis_store, "pipeline", return_value=pipe)
+
+        assert better_mocked_redis_client.delete_if_value_matches("lock-key", "token-1") is False

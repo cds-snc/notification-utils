@@ -28,6 +28,7 @@ annual-limit: {
 
 """
 
+import uuid
 from datetime import datetime
 
 from flask import current_app
@@ -71,6 +72,8 @@ OVER_SMS_BILLABLE_UNITS_LIMIT = "over_sms_billable_units_limit"
 
 STATUS_FIELDS = [NEAR_SMS_LIMIT, NEAR_EMAIL_LIMIT, OVER_SMS_LIMIT, OVER_EMAIL_LIMIT]
 
+DEFAULT_SEEDING_LOCK_TTL_SECONDS = 120
+
 
 def annual_limit_notifications_v2_key(service_id):
     """
@@ -84,6 +87,13 @@ def annual_limit_status_key(service_id):
     Generates the Redis hash key for storing annual limit information of a service.
     """
     return f"annual-limit:{service_id}:status"
+
+
+def annual_limit_seeding_lock_key(service_id):
+    """
+    Generates the Redis key for the per-service annual limit seeding lock.
+    """
+    return f"annual-limit:{service_id}:seeding-lock"
 
 
 def prepare_byte_dict(byte_dict: dict, value_type=str, required_keys=None):
@@ -255,6 +265,27 @@ class RedisAnnualLimit:
         # We are now setting the seeded value for notifications_v2
         self._redis_client.set_hash_value(
             annual_limit_notifications_v2_key(service_id), SEEDED_AT, datetime.utcnow().strftime("%Y-%m-%d")
+        )
+
+    def acquire_seeding_lock(self, service_id: str, ttl: int = DEFAULT_SEEDING_LOCK_TTL_SECONDS) -> str | None:
+        """Attempt to acquire a per-service seeding lock using SET NX EX.
+
+        Returns a unique lock token if acquired, or None if another worker already holds the lock.
+        """
+        lock_token = str(uuid.uuid4())
+        acquired = self._redis_client.set(
+            annual_limit_seeding_lock_key(service_id),
+            lock_token,
+            ex=ttl,
+            nx=True,
+        )
+        return lock_token if acquired else None
+
+    def release_seeding_lock(self, service_id: str, lock_token: str) -> bool:
+        """Release the per-service seeding lock only if it is still owned by `lock_token`."""
+        return self._redis_client.delete_if_value_matches(
+            annual_limit_seeding_lock_key(service_id),
+            lock_token,
         )
 
     def clear_notification_counts(self, service_id: str):

@@ -26,6 +26,7 @@ from notifications_utils.clients.redis.annual_limit import (
     TOTAL_SMS_FISCAL_YEAR_TO_YESTERDAY,
     RedisAnnualLimit,
     annual_limit_notifications_v2_key,
+    annual_limit_seeding_lock_key,
     annual_limit_status_key,
 )
 from notifications_utils.clients.redis.redis_client import RedisClient
@@ -547,6 +548,28 @@ def test_check_has_warning_been_sent_with_billable_units_email(mock_annual_limit
 def test_check_has_warning_been_sent_with_billable_units_returns_none_when_not_set(mock_annual_limit_client, mocked_service_id):
     result = mock_annual_limit_client.check_has_warning_been_sent_with_billable_units(mocked_service_id, "sms")
     assert result is None
+
+
+def test_seeding_lock_key(mocked_service_id):
+    assert annual_limit_seeding_lock_key(mocked_service_id) == f"annual-limit:{mocked_service_id}:seeding-lock"
+
+
+def test_acquire_and_release_seeding_lock(mock_annual_limit_client, mocked_service_id):
+    token = mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60)
+    assert token is not None
+
+    # A second caller cannot acquire the lock while it is held
+    assert mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60) is None
+
+    # Releasing with the wrong token does not release the lock
+    assert mock_annual_limit_client.release_seeding_lock(mocked_service_id, "wrong-token") is False
+    assert mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60) is None
+
+    # Releasing with the owning token succeeds and allows re-acquisition
+    assert mock_annual_limit_client.release_seeding_lock(mocked_service_id, token) is True
+    new_token = mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60)
+    assert new_token is not None
+    assert new_token != token
 
 
 @freeze_time("2024-10-25 12:00:00.000000")

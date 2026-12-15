@@ -7,7 +7,7 @@ from flask import current_app
 from flask_redis import FlaskRedis
 
 # expose redis exceptions so that they can be caught
-from redis.exceptions import RedisError  # noqa
+from redis.exceptions import RedisError, WatchError  # noqa
 
 
 def prepare_value(val):
@@ -242,9 +242,33 @@ class RedisClient:
         value = prepare_value(value)
         if self.active:
             try:
-                self.redis_store.set(key, value, ex, px, nx, xx)
+                return self.redis_store.set(key, value, ex, px, nx, xx)
             except Exception as e:
                 self.__handle_exception(e, raise_exception, "set", key)
+        return None
+
+    def delete_if_value_matches(self, key, expected_value, raise_exception=False) -> bool:
+        """Atomically delete `key` only if its current value equals `expected_value`."""
+        key = prepare_value(key)
+        expected_value = prepare_value(expected_value)
+        expected_bytes = expected_value if isinstance(expected_value, bytes) else str(expected_value).encode("utf-8")
+        if self.active:
+            try:
+                with self.redis_store.pipeline() as pipe:
+                    pipe.watch(key)
+                    current_value = pipe.get(key)
+                    if current_value != expected_bytes:
+                        pipe.unwatch()
+                        return False
+                    pipe.multi()
+                    pipe.delete(key)
+                    result = pipe.execute()
+                    return bool(result and result[0])
+            except WatchError:
+                return False
+            except Exception as e:
+                self.__handle_exception(e, raise_exception, "delete_if_value_matches", key)
+        return False
 
     def incr(self, key, raise_exception=False):
         key = prepare_value(key)
