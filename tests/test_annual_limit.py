@@ -555,21 +555,30 @@ def test_seeding_lock_key(mocked_service_id):
 
 
 def test_acquire_and_release_seeding_lock(mock_annual_limit_client, mocked_service_id):
-    token = mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60)
-    assert token is not None
+    lock = mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60)
+    assert lock is not None
 
     # A second caller cannot acquire the lock while it is held
     assert mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60) is None
 
-    # Releasing with the wrong token does not release the lock
-    assert mock_annual_limit_client.release_seeding_lock(mocked_service_id, "wrong-token") is False
-    assert mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60) is None
+    # Releasing with the owning lock succeeds and allows re-acquisition
+    assert mock_annual_limit_client.release_seeding_lock(lock) is True
+    # Releasing an already-released/expired lock returns False without raising
+    assert mock_annual_limit_client.release_seeding_lock(lock) is False
 
-    # Releasing with the owning token succeeds and allows re-acquisition
-    assert mock_annual_limit_client.release_seeding_lock(mocked_service_id, token) is True
-    new_token = mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60)
-    assert new_token is not None
-    assert new_token != token
+    new_lock = mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60)
+    assert new_lock is not None
+    assert mock_annual_limit_client.release_seeding_lock(new_lock) is True
+
+
+def test_has_fiscal_year_counts(mock_annual_limit_client, mocked_service_id):
+    assert mock_annual_limit_client.has_fiscal_year_counts(mocked_service_id) is False
+
+    mock_annual_limit_client.increment_notification_count(mocked_service_id, TOTAL_EMAIL_FISCAL_YEAR_TO_YESTERDAY)
+    assert mock_annual_limit_client.has_fiscal_year_counts(mocked_service_id) is False
+
+    mock_annual_limit_client.increment_notification_count(mocked_service_id, TOTAL_SMS_FISCAL_YEAR_TO_YESTERDAY)
+    assert mock_annual_limit_client.has_fiscal_year_counts(mocked_service_id) is True
 
 
 @freeze_time("2024-10-25 12:00:00.000000")

@@ -28,10 +28,11 @@ annual-limit: {
 
 """
 
-import uuid
 from datetime import datetime
 
 from flask import current_app
+from redis.exceptions import LockError
+from redis.lock import Lock
 
 from notifications_utils.clients.redis.redis_client import RedisClient
 
@@ -72,7 +73,7 @@ OVER_SMS_BILLABLE_UNITS_LIMIT = "over_sms_billable_units_limit"
 
 STATUS_FIELDS = [NEAR_SMS_LIMIT, NEAR_EMAIL_LIMIT, OVER_SMS_LIMIT, OVER_EMAIL_LIMIT]
 
-DEFAULT_SEEDING_LOCK_TTL_SECONDS = 120
+DEFAULT_SEEDING_LOCK_TTL_SECONDS = 300
 
 
 def annual_limit_notifications_v2_key(service_id):
@@ -267,26 +268,36 @@ class RedisAnnualLimit:
             annual_limit_notifications_v2_key(service_id), SEEDED_AT, datetime.utcnow().strftime("%Y-%m-%d")
         )
 
-    def acquire_seeding_lock(self, service_id: str, ttl: int = DEFAULT_SEEDING_LOCK_TTL_SECONDS) -> str | None:
-        """Attempt to acquire a per-service seeding lock using SET NX EX.
+    def has_fiscal_year_counts(self, service_id: str) -> bool:
+        """Return True if both email and SMS fiscal-year-to-yesterday fields exist in Redis."""
+        key = annual_limit_notifications_v2_key(service_id)
+        email_fiscal = self._redis_client.get_hash_field(key, TOTAL_EMAIL_FISCAL_YEAR_TO_YESTERDAY)
+        sms_fiscal = self._redis_client.get_hash_field(key, TOTAL_SMS_FISCAL_YEAR_TO_YESTERDAY)
+        return email_fiscal is not None and sms_fiscal is not None
 
-        Returns a unique lock token if acquired, or None if another worker already holds the lock.
+    def acquire_seeding_lock(self, service_id: str, ttl: int = DEFAULT_SEEDING_LOCK_TTL_SECONDS) -> Lock | None:
+        """Attempt to acquire a non-blocking per-service seeding lock via redis-py's Lock.
+
+        Returns the acquired Lock instance, or None if another worker already holds the lock.
+        Redis errors propagate so callers can distinguish Redis failures from lock contention.
         """
-        lock_token = str(uuid.uuid4())
-        acquired = self._redis_client.set(
+        lock = self._redis_client.redis_store.lock(
             annual_limit_seeding_lock_key(service_id),
-            lock_token,
-            ex=ttl,
-            nx=True,
+            timeout=ttl,
+            blocking=False,
         )
-        return lock_token if acquired else None
+        return lock if lock.acquire(blocking=False) else None
 
-    def release_seeding_lock(self, service_id: str, lock_token: str) -> bool:
-        """Release the per-service seeding lock only if it is still owned by `lock_token`."""
-        return self._redis_client.delete_if_value_matches(
-            annual_limit_seeding_lock_key(service_id),
-            lock_token,
-        )
+    def release_seeding_lock(self, lock: Lock) -> bool:
+        """Release a seeding lock acquired via acquire_seeding_lock().
+
+        Returns True if released cleanly, or False if the lock had already expired or was no longer owned.
+        """
+        try:
+            lock.release()
+            return True
+        except LockError:
+            return False
 
     def clear_notification_counts(self, service_id: str):
         """
