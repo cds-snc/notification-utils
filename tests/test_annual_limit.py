@@ -26,6 +26,8 @@ from notifications_utils.clients.redis.annual_limit import (
     TOTAL_SMS_FISCAL_YEAR_TO_YESTERDAY,
     RedisAnnualLimit,
     annual_limit_notifications_v2_key,
+    annual_limit_seed_queued_key,
+    annual_limit_seeding_lock_key,
     annual_limit_status_key,
 )
 from notifications_utils.clients.redis.redis_client import RedisClient
@@ -547,6 +549,61 @@ def test_check_has_warning_been_sent_with_billable_units_email(mock_annual_limit
 def test_check_has_warning_been_sent_with_billable_units_returns_none_when_not_set(mock_annual_limit_client, mocked_service_id):
     result = mock_annual_limit_client.check_has_warning_been_sent_with_billable_units(mocked_service_id, "sms")
     assert result is None
+
+
+def test_seeding_lock_key(mocked_service_id):
+    assert annual_limit_seeding_lock_key(mocked_service_id) == f"annual-limit:{mocked_service_id}:seeding-lock"
+
+
+def test_acquire_and_release_seeding_lock(mock_annual_limit_client, mocked_service_id):
+    lock = mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60)
+    assert lock is not None
+
+    # A second caller cannot acquire the lock while it is held
+    assert mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60) is None
+
+    # Releasing with the owning lock succeeds and allows re-acquisition
+    assert mock_annual_limit_client.release_seeding_lock(lock) is True
+    # Releasing an already-released/expired lock returns False without raising
+    assert mock_annual_limit_client.release_seeding_lock(lock) is False
+
+    new_lock = mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60)
+    assert new_lock is not None
+    assert mock_annual_limit_client.release_seeding_lock(new_lock) is True
+
+
+def test_has_fiscal_year_counts(mock_annual_limit_client, mocked_service_id):
+    assert mock_annual_limit_client.has_fiscal_year_counts(mocked_service_id) is False
+
+    mock_annual_limit_client.increment_notification_count(mocked_service_id, TOTAL_EMAIL_FISCAL_YEAR_TO_YESTERDAY)
+    assert mock_annual_limit_client.has_fiscal_year_counts(mocked_service_id) is False
+
+    mock_annual_limit_client.increment_notification_count(mocked_service_id, TOTAL_SMS_FISCAL_YEAR_TO_YESTERDAY)
+    assert mock_annual_limit_client.has_fiscal_year_counts(mocked_service_id) is True
+
+
+def test_acquire_seeding_lock_with_blocking_timeout(mock_annual_limit_client, mocked_service_id):
+    lock = mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60)
+    assert lock is not None
+
+    # Blocking acquisition times out cleanly and returns None when still held
+    assert mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60, blocking_timeout=0.05) is None
+
+    assert mock_annual_limit_client.release_seeding_lock(lock) is True
+    acquired = mock_annual_limit_client.acquire_seeding_lock(mocked_service_id, ttl=60, blocking_timeout=0.05)
+    assert acquired is not None
+    assert mock_annual_limit_client.release_seeding_lock(acquired) is True
+
+
+def test_mark_and_clear_seed_queued(mock_annual_limit_client, mocked_service_id):
+    assert annual_limit_seed_queued_key(mocked_service_id) == f"annual-limit:{mocked_service_id}:seed-queued"
+
+    assert mock_annual_limit_client.mark_seed_queued(mocked_service_id, ttl=300) is True
+    # Second call while marked returns False (deduped)
+    assert mock_annual_limit_client.mark_seed_queued(mocked_service_id, ttl=300) is False
+
+    mock_annual_limit_client.clear_seed_queued(mocked_service_id)
+    assert mock_annual_limit_client.mark_seed_queued(mocked_service_id, ttl=300) is True
 
 
 @freeze_time("2024-10-25 12:00:00.000000")
