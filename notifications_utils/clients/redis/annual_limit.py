@@ -74,6 +74,7 @@ OVER_SMS_BILLABLE_UNITS_LIMIT = "over_sms_billable_units_limit"
 STATUS_FIELDS = [NEAR_SMS_LIMIT, NEAR_EMAIL_LIMIT, OVER_SMS_LIMIT, OVER_EMAIL_LIMIT]
 
 DEFAULT_SEEDING_LOCK_TTL_SECONDS = 300
+DEFAULT_SEED_QUEUED_TTL_SECONDS = 300
 
 
 def annual_limit_notifications_v2_key(service_id):
@@ -95,6 +96,13 @@ def annual_limit_seeding_lock_key(service_id):
     Generates the Redis key for the per-service annual limit seeding lock.
     """
     return f"annual-limit:{service_id}:seeding-lock"
+
+
+def annual_limit_seed_queued_key(service_id):
+    """
+    Generates the Redis key used to deduplicate queued async annual-limit seed tasks per service.
+    """
+    return f"annual-limit:{service_id}:seed-queued"
 
 
 def prepare_byte_dict(byte_dict: dict, value_type=str, required_keys=None):
@@ -271,22 +279,34 @@ class RedisAnnualLimit:
     def has_fiscal_year_counts(self, service_id: str) -> bool:
         """Return True if both email and SMS fiscal-year-to-yesterday fields exist in Redis."""
         key = annual_limit_notifications_v2_key(service_id)
-        email_fiscal = self._redis_client.get_hash_field(key, TOTAL_EMAIL_FISCAL_YEAR_TO_YESTERDAY)
-        sms_fiscal = self._redis_client.get_hash_field(key, TOTAL_SMS_FISCAL_YEAR_TO_YESTERDAY)
-        return email_fiscal is not None and sms_fiscal is not None
+        values = self._redis_client.redis_store.hmget(
+            key,
+            [TOTAL_EMAIL_FISCAL_YEAR_TO_YESTERDAY, TOTAL_SMS_FISCAL_YEAR_TO_YESTERDAY],
+        )
+        return all(v is not None for v in values)
 
-    def acquire_seeding_lock(self, service_id: str, ttl: int = DEFAULT_SEEDING_LOCK_TTL_SECONDS) -> Lock | None:
-        """Attempt to acquire a non-blocking per-service seeding lock via redis-py's Lock.
+    def acquire_seeding_lock(
+        self,
+        service_id: str,
+        ttl: int = DEFAULT_SEEDING_LOCK_TTL_SECONDS,
+        blocking_timeout: float | None = None,
+    ) -> Lock | None:
+        """Attempt to acquire a per-service seeding lock via redis-py's Lock.
 
-        Returns the acquired Lock instance, or None if another worker already holds the lock.
+        When `blocking_timeout` is None (default), acquisition is non-blocking.
+        When `blocking_timeout` is provided, waits up to that many seconds for the lock.
+        Returns the acquired Lock instance, or None if another worker holds the lock.
         Redis errors propagate so callers can distinguish Redis failures from lock contention.
         """
+        blocking = blocking_timeout is not None
         lock = self._redis_client.redis_store.lock(
             annual_limit_seeding_lock_key(service_id),
             timeout=ttl,
-            blocking=False,
+            blocking=blocking,
+            blocking_timeout=blocking_timeout,
         )
-        return lock if lock.acquire(blocking=False) else None
+        acquired = lock.acquire(blocking=blocking, blocking_timeout=blocking_timeout)
+        return lock if acquired else None
 
     def release_seeding_lock(self, lock: Lock) -> bool:
         """Release a seeding lock acquired via acquire_seeding_lock().
@@ -298,6 +318,28 @@ class RedisAnnualLimit:
             return True
         except LockError:
             return False
+
+    def mark_seed_queued(self, service_id: str, ttl: int = DEFAULT_SEED_QUEUED_TTL_SECONDS) -> bool:
+        """Atomically mark a service's async seed as queued using SET NX EX.
+
+        Returns True if marked (caller should enqueue), False if already queued.
+        Redis errors propagate so callers can distinguish Redis failures from deduplication.
+        """
+        return bool(
+            self._redis_client.redis_store.set(
+                annual_limit_seed_queued_key(service_id),
+                "1",
+                ex=ttl,
+                nx=True,
+            )
+        )
+
+    def clear_seed_queued(self, service_id: str) -> None:
+        """Clear the per-service async seed queued marker.
+
+        Redis errors propagate consistently with mark_seed_queued().
+        """
+        self._redis_client.redis_store.delete(annual_limit_seed_queued_key(service_id))
 
     def clear_notification_counts(self, service_id: str):
         """
