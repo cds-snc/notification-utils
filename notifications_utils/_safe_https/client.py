@@ -57,7 +57,7 @@ from .policy import (
     _validate_timeout,
     parse_https_url,
 )
-from .resolver import SystemAddressResolver, _resolve_and_validate
+from .resolver import DNSAddressResolver, SystemAddressResolver, _resolve_and_validate
 from .types import (
     AddressConnector,
     AddressResolver,
@@ -294,7 +294,7 @@ class SafeHTTPSClient:
 
     Args:
         resolver: Optional :class:`AddressResolver` implementation. If omitted,
-            :class:`SystemAddressResolver` is used.
+            :class:`DNSAddressResolver` is used.
         connector: Optional :class:`AddressConnector` implementation. If
             omitted, :class:`SocketAddressConnector` is used.
         ssl_context: Optional verified TLS context. Supplied contexts must
@@ -325,7 +325,7 @@ class SafeHTTPSClient:
     ) -> None:
         _validate_revalidate_dns_on_reuse(revalidate_dns_on_reuse)
         _validate_max_connection_attempts(max_connection_attempts)
-        self.resolver = resolver if resolver is not None else SystemAddressResolver()
+        self.resolver = resolver if resolver is not None else DNSAddressResolver()
         self.connector = connector if connector is not None else SocketAddressConnector()
         self.ssl_context = _default_ssl_context() if ssl_context is None else ssl_context
         self.revalidate_dns_on_reuse = revalidate_dns_on_reuse
@@ -807,6 +807,7 @@ class SafeHTTPSClient:
 __all__ = [
     "AddressConnector",
     "AddressResolver",
+    "DNSAddressResolver",
     "HTTPSRedirectPolicy",
     "HTTPSRequestTarget",
     "HTTPSResponse",

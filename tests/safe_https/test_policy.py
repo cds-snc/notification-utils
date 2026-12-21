@@ -43,6 +43,7 @@ from notifications_utils.safe_https import (
     HTTPSTransportError,
     ResolvedAddress,
     SafeHTTPSClient,
+    SystemAddressResolver,
     parse_https_url,
     validate,
     validate_target,
@@ -174,8 +175,13 @@ def test_validate_hostname_returns_normalized_target_without_opening_connection(
     assert resolver.calls == [("example.com", 8443)]
 
 
-def test_validate_uses_injected_resolver_without_constructing_system_resolver(monkeypatch):
+def test_validate_uses_injected_resolver_without_constructing_default_resolver(monkeypatch):
     resolver = FakeResolver([("93.184.216.34",)])
+    monkeypatch.setattr(
+        https_resolver,
+        "DNSAddressResolver",
+        lambda: pytest.fail("DNSAddressResolver must not be used when resolver is injected"),
+    )
     monkeypatch.setattr(
         https_resolver,
         "SystemAddressResolver",
@@ -196,6 +202,11 @@ def test_validate_uses_falsey_injected_resolver(monkeypatch):
     resolver = FalseyResolver([("93.184.216.34",)])
     monkeypatch.setattr(
         https_resolver,
+        "DNSAddressResolver",
+        lambda: pytest.fail("DNSAddressResolver must not be used when resolver is injected"),
+    )
+    monkeypatch.setattr(
+        https_resolver,
         "SystemAddressResolver",
         lambda: pytest.fail("SystemAddressResolver must not be used when resolver is injected"),
     )
@@ -206,7 +217,7 @@ def test_validate_uses_falsey_injected_resolver(monkeypatch):
     assert resolver.calls == [("example.com", 443)]
 
 
-def test_validate_uses_system_resolver_when_no_resolver_is_injected(monkeypatch):
+def test_validate_uses_dns_resolver_when_no_resolver_is_injected(monkeypatch):
     calls: list[tuple[str] | tuple[str, int]] = []
 
     class RecordingResolver:
@@ -217,13 +228,26 @@ def test_validate_uses_system_resolver_when_no_resolver_is_injected(monkeypatch)
             calls.append((hostname, port))
             return (ResolvedAddress.from_ip("93.184.216.34", port),)
 
-    monkeypatch.setattr(https_resolver, "SystemAddressResolver", RecordingResolver)
+    monkeypatch.setattr(https_resolver, "DNSAddressResolver", RecordingResolver)
 
     target = validate("https://Example.COM:8443/hook")
 
     assert target.hostname == "example.com"
     assert target.port == 8443
     assert calls == [("init",), ("example.com", 8443)]
+
+
+def test_validate_accepts_explicit_system_resolver_fallback(monkeypatch):
+    monkeypatch.setattr(
+        https_resolver.socket,
+        "getaddrinfo",
+        lambda hostname, port, **kwargs: [(https_resolver.socket.AF_INET, 1, 6, "", ("93.184.216.34", port))],
+    )
+
+    target = validate("https://Example.COM:8443/hook", resolver=SystemAddressResolver())
+
+    assert target.hostname == "example.com"
+    assert target.port == 8443
 
 
 def test_validate_target_applies_target_policy_without_resolution():

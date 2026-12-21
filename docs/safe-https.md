@@ -108,8 +108,9 @@ The main entry points are:
 - `SafeHTTPSClient.get/post/put/patch/delete/head/options(...)`: convenience wrappers around `request`.
 - `SafeHTTPSClient.close()`: close the client's idle keep-alive connections; the client also supports context-manager cleanup.
 - `HTTPSResponse`: status code, reason, response headers, and fully read, size-bounded response body.
-- `AddressResolver` and `AddressConnector`: injectable resolver and numeric-socket seams for tests.
-- `SystemAddressResolver` and `SocketAddressConnector`: default production implementations.
+- `AddressResolver` and `AddressConnector`: injectable resolver and numeric-socket seams for custom resolution or tests.
+- `DNSAddressResolver` and `SocketAddressConnector`: default production implementations (`DNSAddressResolver` enforces bounded, uncached `A`/`AAAA` lookups with `timeout=2.0`s per attempt and `lifetime=5.0`s total wall time, without search-domain expansion).
+- `SystemAddressResolver`: alternative `socket.getaddrinfo`-based `AddressResolver` retained for callers that explicitly want platform stub resolution (note that `socket.getaddrinfo` has no application-level DNS timeout).
 - `HTTPSPolicyError` and `HTTPSTransportError`: structured failure types.
 
 Internally, the implementation follows the same stages as the public API:
