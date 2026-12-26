@@ -1,5 +1,5 @@
 # Container image that runs your code
-FROM python:3.12@sha256:17b9724493d916f56565c131f389faff2597f46dec6ce09516f95125bc9f519f
+FROM python:3.15.2@sha256:011aa1ec1331c5ebb4a68eb52c64fe5c8d086f3cd7c2b3ea059cf73e17a7a054
 
 RUN apt update
 RUN apt install -y python3-pip python3 git libmagic-dev
