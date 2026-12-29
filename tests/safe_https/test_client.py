@@ -3,10 +3,15 @@ import dataclasses
 import http.client
 import io
 import ipaddress
+import math
 import socket
 import ssl
 from typing import NamedTuple, cast
 
+import dns.exception
+import dns.name
+import dns.rdatatype
+import dns.resolver
 import notifications_utils._safe_https.client as https_client
 import notifications_utils._safe_https.connector as https_connector
 import notifications_utils._safe_https.resolver as https_resolver
@@ -57,6 +62,7 @@ from notifications_utils.safe_https import (
     UNSUPPORTED_SCHEME,
     URL_TOO_LONG,
     USERINFO_NOT_ALLOWED,
+    DNSAddressResolver,
     HTTPSPolicyError,
     HTTPSTransportError,
     ResolvedAddress,
@@ -392,6 +398,11 @@ def test_safe_client_uses_falsey_injected_resolver(fake_http, monkeypatch):
     resolver = FalseyResolver([("93.184.216.34",)])
     connector = FakeConnector()
     tls_context = FakeTLSContext()
+    monkeypatch.setattr(
+        https_client,
+        "DNSAddressResolver",
+        lambda: pytest.fail("DNSAddressResolver must not be used when resolver is injected"),
+    )
     monkeypatch.setattr(
         https_client,
         "SystemAddressResolver",
@@ -1724,3 +1735,288 @@ def test_security_error_details_are_immutable():
 
     with pytest.raises(TypeError):
         cast(dict[str, object], error.value.details)["leak"] = "value"
+
+
+def test_safe_client_defaults_to_dns_resolver_and_accepts_system_resolver():
+    default_client = SafeHTTPSClient()
+    fallback_client = SafeHTTPSClient(resolver=SystemAddressResolver())
+
+    assert isinstance(default_client.resolver, DNSAddressResolver)
+    assert default_client.resolver.timeout == 2.0
+    assert default_client.resolver.lifetime == 5.0
+    assert isinstance(fallback_client.resolver, SystemAddressResolver)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [0, -1.0, True, False, math.nan, math.inf, "2.0", None],
+)
+def test_dns_resolver_rejects_invalid_timeout_and_lifetime(invalid_value):
+    with pytest.raises(HTTPSPolicyError) as timeout_error:
+        DNSAddressResolver(timeout=cast(float, invalid_value))
+    with pytest.raises(HTTPSPolicyError) as lifetime_error:
+        DNSAddressResolver(lifetime=cast(float, invalid_value))
+
+    assert timeout_error.value.code == INVALID_TIMEOUT
+    assert lifetime_error.value.code == INVALID_TIMEOUT
+
+
+class _FakeDNSRecord:
+    def __init__(self, address: object) -> None:
+        self.address = address
+
+
+def test_dns_resolver_queries_uncached_root_anchored_a_and_aaaa_and_interleaves_answers(monkeypatch):
+    created_resolvers: list["_FakeStubResolver"] = []
+
+    class _FakeStubResolver:
+        def __init__(self) -> None:
+            self.cache: object = "unexpected"
+            self.search: list[object] = ["svc.cluster.local"]
+            self.use_search_by_default = True
+            self.timeout = 0.0
+            self.lifetime = 0.0
+            self.calls: list[tuple[dns.name.Name, dns.rdatatype.RdataType, bool, float, bool]] = []
+            created_resolvers.append(self)
+
+        def resolve(self, qname, rdtype, *, raise_on_no_answer, lifetime, search):
+            self.calls.append((qname, rdtype, raise_on_no_answer, lifetime, search))
+            if rdtype == dns.rdatatype.A:
+                return [
+                    _FakeDNSRecord("93.184.216.34"),
+                    _FakeDNSRecord("93.184.216.34"),
+                    _FakeDNSRecord("93.184.216.35"),
+                ]
+            assert rdtype == dns.rdatatype.AAAA
+            return [
+                _FakeDNSRecord("2001:4860:4860::8888"),
+                _FakeDNSRecord("2001:4860:4860::8844"),
+            ]
+
+    monkeypatch.setattr(https_resolver.dns.resolver, "Resolver", _FakeStubResolver)
+    clock_values = iter([100.0, 100.2, 101.5])
+    monkeypatch.setattr(https_resolver.time, "monotonic", lambda: next(clock_values))
+
+    resolver = DNSAddressResolver(timeout=1.5, lifetime=4.0)
+    addresses = resolver.resolve("callback.example", 8443)
+
+    assert [str(address.address) for address in addresses] == [
+        "93.184.216.34",
+        "2001:4860:4860::8888",
+        "93.184.216.35",
+        "2001:4860:4860::8844",
+    ]
+    assert all(address.port == 8443 for address in addresses)
+    assert len(created_resolvers) == 1
+    stub = created_resolvers[0]
+    assert stub.cache is None
+    assert stub.search == []
+    assert stub.use_search_by_default is False
+    assert stub.timeout == 1.5
+    assert stub.lifetime == 4.0
+    expected_qname = dns.name.from_text("callback.example", dns.name.root)
+    assert stub.calls == [
+        (expected_qname, dns.rdatatype.A, False, pytest.approx(3.8), False),
+        (expected_qname, dns.rdatatype.AAAA, False, pytest.approx(2.5), False),
+    ]
+
+
+def test_dns_resolver_accepts_single_stack_answers_and_rejects_empty_answers(monkeypatch):
+    answers: dict[dns.rdatatype.RdataType, list[_FakeDNSRecord]] = {
+        dns.rdatatype.A: [],
+        dns.rdatatype.AAAA: [_FakeDNSRecord("2001:4860:4860::8888")],
+    }
+
+    class _FakeStubResolver:
+        def resolve(self, qname, rdtype, **kwargs):
+            return answers[rdtype]
+
+    monkeypatch.setattr(https_resolver.dns.resolver, "Resolver", _FakeStubResolver)
+
+    ipv6_only = DNSAddressResolver().resolve("callback.example", 443)
+    assert [str(address.address) for address in ipv6_only] == ["2001:4860:4860::8888"]
+
+    answers[dns.rdatatype.AAAA] = []
+    with pytest.raises(HTTPSTransportError) as empty_error:
+        DNSAddressResolver().resolve("callback.example", 443)
+
+    assert empty_error.value.code == DNS_NO_ADDRESSES
+    assert empty_error.value.retryable is True
+    assert empty_error.value.details == {"hostname": "callback.example", "port": 443}
+
+
+def test_dns_resolver_maps_no_answer_exception_to_dns_no_addresses(monkeypatch):
+    class _NoAnswerResolver:
+        def resolve(self, *args, **kwargs):
+            raise dns.resolver.NoAnswer()
+
+    monkeypatch.setattr(https_resolver.dns.resolver, "Resolver", _NoAnswerResolver)
+
+    with pytest.raises(HTTPSTransportError) as error:
+        DNSAddressResolver().resolve("callback.example", 443)
+
+    assert error.value.code == DNS_NO_ADDRESSES
+    assert error.value.details == {"hostname": "callback.example", "port": 443}
+
+
+def test_dns_resolver_enforces_shared_lifetime_budget_before_second_query(monkeypatch):
+    calls: list[dns.rdatatype.RdataType] = []
+
+    class _SlowAResolver:
+        def resolve(self, qname, rdtype, **kwargs):
+            calls.append(rdtype)
+            return [_FakeDNSRecord("93.184.216.34")]
+
+    monkeypatch.setattr(https_resolver.dns.resolver, "Resolver", _SlowAResolver)
+    clock_values = iter([10.0, 10.1, 15.0])
+    monkeypatch.setattr(https_resolver.time, "monotonic", lambda: next(clock_values))
+
+    with pytest.raises(HTTPSTransportError) as error:
+        DNSAddressResolver(timeout=2.0, lifetime=5.0).resolve("callback.example", 443)
+
+    assert calls == [dns.rdatatype.A]
+    assert error.value.code == DNS_RESOLUTION_FAILED
+    assert error.value.retryable is True
+    assert error.value.details == {
+        "exception_type": "LifetimeTimeout",
+        "hostname": "callback.example",
+        "port": 443,
+    }
+
+
+@pytest.mark.parametrize(
+    ("second_query_error", "expected_type"),
+    [
+        (dns.resolver.LifetimeTimeout(), "LifetimeTimeout"),
+        (dns.resolver.NoNameservers(), "NoNameservers"),
+        (dns.resolver.NXDOMAIN(), "NXDOMAIN"),
+        (dns.resolver.NoResolverConfiguration("secret path"), "NoResolverConfiguration"),
+    ],
+)
+def test_dns_resolver_fails_closed_when_second_family_query_errors(monkeypatch, second_query_error, expected_type):
+    class _PartialFailureResolver:
+        def resolve(self, qname, rdtype, **kwargs):
+            if rdtype == dns.rdatatype.A:
+                return [_FakeDNSRecord("93.184.216.34")]
+            raise second_query_error
+
+    monkeypatch.setattr(https_resolver.dns.resolver, "Resolver", _PartialFailureResolver)
+
+    with pytest.raises(HTTPSTransportError) as error:
+        DNSAddressResolver().resolve("callback.example", 443)
+
+    assert error.value.code == DNS_RESOLUTION_FAILED
+    assert error.value.retryable is True
+    assert error.value.details == {
+        "exception_type": expected_type,
+        "hostname": "callback.example",
+        "port": 443,
+    }
+    assert "secret" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "bad_hostname",
+    ["", ".", "example..com", "callback\\example", "éxample.com", "bad\x00host"],
+)
+def test_dns_resolver_rejects_invalid_hostnames_as_transport_errors(bad_hostname):
+    with pytest.raises(HTTPSTransportError) as error:
+        DNSAddressResolver().resolve(bad_hostname, 443)
+
+    assert error.value.code == DNS_RESOLUTION_FAILED
+    assert error.value.details["hostname"] == bad_hostname
+    assert error.value.details["port"] == 443
+
+
+@pytest.mark.parametrize(
+    ("a_records", "aaaa_records", "port", "expected_type"),
+    [
+        ([_FakeDNSRecord(123)], [], 443, "ValueError"),
+        ([_FakeDNSRecord("2001:4860:4860::8888")], [], 443, "ValueError"),
+        ([], [_FakeDNSRecord("93.184.216.34")], 443, "ValueError"),
+        ([_FakeDNSRecord("not-an-ip")], [], 443, "HTTPSPolicyError"),
+        ([], [_FakeDNSRecord("fe80::1%eth0")], 443, "HTTPSPolicyError"),
+        ([_FakeDNSRecord("93.184.216.34")], [], 0, "HTTPSPolicyError"),
+    ],
+)
+def test_dns_resolver_maps_malformed_records_to_transport_error(
+    monkeypatch,
+    a_records,
+    aaaa_records,
+    port,
+    expected_type,
+):
+    class _MalformedRecordResolver:
+        def resolve(self, qname, rdtype, **kwargs):
+            return a_records if rdtype == dns.rdatatype.A else aaaa_records
+
+    monkeypatch.setattr(https_resolver.dns.resolver, "Resolver", _MalformedRecordResolver)
+
+    with pytest.raises(HTTPSTransportError) as error:
+        DNSAddressResolver().resolve("callback.example", port)
+
+    assert error.value.code == DNS_RESOLUTION_FAILED
+    assert error.value.details == {
+        "exception_type": expected_type,
+        "hostname": "callback.example",
+        "port": port,
+    }
+
+
+def test_dns_resolver_reuses_cached_stdlib_resolver_configuration(monkeypatch):
+    init_count = 0
+
+    class _CountingStdlibResolver:
+        def __init__(self) -> None:
+            nonlocal init_count
+            init_count += 1
+            self.cache: object = None
+            self.search: list[object] = []
+            self.use_search_by_default = False
+            self.timeout = 0.0
+            self.lifetime = 0.0
+
+        def resolve(self, qname, rdtype, **kwargs):
+            return [_FakeDNSRecord("93.184.216.34")] if rdtype == dns.rdatatype.A else []
+
+    monkeypatch.setattr(https_resolver, "_configured_dns_resolvers", {})
+    monkeypatch.setattr(https_resolver, "_STDLIB_DNS_RESOLVER_CLS", _CountingStdlibResolver)
+    monkeypatch.setattr(https_resolver.dns.resolver, "Resolver", _CountingStdlibResolver)
+
+    first = DNSAddressResolver().resolve("callback.example", 443)
+    second = DNSAddressResolver().resolve("other.example", 443)
+
+    assert init_count == 1
+    assert [str(address.address) for address in first] == ["93.184.216.34"]
+    assert [str(address.address) for address in second] == ["93.184.216.34"]
+
+
+def test_dns_resolver_bounds_wall_time_against_unresponsive_udp_server():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent_dns_server:
+        silent_dns_server.bind(("127.0.0.1", 0))
+        _, port = silent_dns_server.getsockname()
+
+        resolver = DNSAddressResolver(timeout=0.05, lifetime=0.12)
+        stub = dns.resolver.Resolver(configure=False)
+        stub.nameservers = ["127.0.0.1"]
+        stub.nameserver_ports = {"127.0.0.1": port}
+        stub.cache = None
+        stub.search = []
+        stub.use_search_by_default = False
+        stub.timeout = resolver.timeout
+        stub.lifetime = resolver.lifetime
+        resolver._dns_resolver = stub
+
+        start = https_resolver.time.monotonic()
+        with pytest.raises(HTTPSTransportError) as error:
+            resolver.resolve("callback.example", 443)
+        elapsed = https_resolver.time.monotonic() - start
+
+    assert elapsed < 1.0
+    assert error.value.code == DNS_RESOLUTION_FAILED
+    assert error.value.retryable is True
+    assert error.value.details == {
+        "exception_type": "LifetimeTimeout",
+        "hostname": "callback.example",
+        "port": 443,
+    }

@@ -30,9 +30,9 @@ connects directly to a validated numeric address before verifying TLS. By
 default, pooled connections are reused without a fresh DNS lookup; set
 ``revalidate_dns_on_reuse=True`` when each request must revalidate the current
 resolver answers. It returns an :class:`HTTPSResponse`. The default
-:class:`SystemAddressResolver` and :class:`SocketAddressConnector` can be
-replaced with implementations of :class:`AddressResolver` and
-:class:`AddressConnector` for tests.
+:class:`DNSAddressResolver` and :class:`SocketAddressConnector` can be
+replaced with implementations of :class:`AddressResolver` (including
+:class:`SystemAddressResolver`) and :class:`AddressConnector`.
 
 Redirects are disabled by default and 3xx responses are returned unchanged.
 Set ``redirect_policy=HTTPSRedirectPolicy(follow_redirects=True)`` to enable
@@ -119,7 +119,7 @@ from ._safe_https.errors import (
     HTTPSTransportError,
 )
 from ._safe_https.policy import parse_https_url, validate_target
-from ._safe_https.resolver import SystemAddressResolver, validate
+from ._safe_https.resolver import DNSAddressResolver, SystemAddressResolver, validate
 from ._safe_https.types import (
     AddressConnector,
     AddressResolver,
@@ -134,6 +134,7 @@ __all__ = [
     "AMBIGUOUS_ENCODING",
     "AddressConnector",
     "AddressResolver",
+    "DNSAddressResolver",
     "HTTPMethod",
     "HTTPSPolicyError",
     "HTTPSRedirectPolicy",
